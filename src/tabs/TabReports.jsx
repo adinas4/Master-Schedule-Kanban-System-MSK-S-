@@ -40,6 +40,8 @@ import logoPrl from '../assets/kop-mrp.png';
 import SearchableSelectDropdown from '../components/SearchableSelectDropdown';
 import { REPORT_DESCRIPTIONS, REPORT_GROUP_DESCRIPTIONS } from '../data/menuDescriptions';
 import TabReportInbound from './TabReportInbound';
+import TabIncomingReport from './TabIncomingReport';
+import TabDailyStockSummary from './TabDailyStockSummary';
 
 const SafeResponsiveContainer = ({ children }) => {
   const containerRef = useRef(null);
@@ -403,6 +405,7 @@ const TabReports = (props) => {
         icon: Coins,
         reports: [
           { key: 'stock-coverage', label: 'Stock Coverage', icon: BarChart3, access: canViewReport },
+          { key: 'daily-stock-summary', label: 'Daily Stock Summary', icon: BarChart3, access: canViewReport },
           { key: 'stock-by-customer', label: 'Stok per Customer', icon: BarChart3, access: canViewReport },
           { key: 'slow-moving', label: 'Slow & Dead Stock', icon: TrendingDown, access: canViewReport },
           { key: 'item-summary', label: 'Laporan per Barang', icon: FileText, access: canViewReport },
@@ -416,6 +419,7 @@ const TabReports = (props) => {
         label: 'Inbound',
         icon: Truck,
         reports: [
+          { key: 'incoming-report', label: 'Laporan Incoming', icon: FileText, access: canViewReport },
           { key: 'rn-report', label: 'Laporan per RN', icon: FileText, access: canViewReport },
           { key: 'master-po-report', label: 'Master PO', icon: FileText, access: canViewReport },
           { key: 'inbound-performance', label: 'Inbound Performance', icon: ArrowDownUp, access: canViewReport },
@@ -1263,35 +1267,18 @@ const TabReports = (props) => {
     [month.key]: index + 1,
   }), {});
   const qualitySps = qualityObjectivesData?.sps || {};
-  const qualitySpsMonths = Array.isArray(qualitySps.months) && qualitySps.months.length > 0
-    ? qualitySps.months
-    : monthOptions.map((month, index) => ({
-      month: index + 1,
-      key: month.key,
-      label: `${month.label}-${String(qualityObjectivesYear || new Date().getFullYear()).slice(-2)}`,
-      incomingQty: 0,
-      dnOrderQty: 0,
-      percent: 0,
-      status: '',
-      hasData: false,
-      inPeriod: true,
-    }));
-  const qualitySpsChartRows = qualitySpsMonths.map((month) => ({
-    label: month.label,
-    incomingQty: month.hasData ? Number(month.incomingQty || 0) : null,
-    dnOrderQty: month.hasData ? Number(month.dnOrderQty || 0) : null,
-    percent: month.hasData ? Number(month.percent || 0) : null,
-  }));
+  const qualityUnitReports = qualitySps.units || [];
   const qualitySpsYear = qualitySps.year || qualityObjectivesYear || new Date().getFullYear();
+  const qualitySpsSupplierCode = qualitySps.supplier ?? qualityObjectivesSupplier;
   const qualitySpsSupplierLabel = (() => {
-    const supplierValue = qualitySps.supplier || qualityObjectivesSupplier || '';
+    const supplierValue = qualitySpsSupplierCode;
     if (!supplierValue) return 'ALL SUPPLIER';
     const option = masterSupplierOptions.find((item) => item.value === supplierValue || item.id === supplierValue || item.name === supplierValue);
     return option?.label || supplierValue;
   })();
   const qualityMonthRangeText = (() => {
-    const startIndex = monthOptionIndexMap[qualityObjectivesMonthStart] || Number(qualitySps.monthStart || 1);
-    const endIndex = monthOptionIndexMap[qualityObjectivesMonthEnd] || Number(qualitySps.monthEnd || 12);
+    const startIndex = qualitySps.monthStart || monthOptionIndexMap[qualityObjectivesMonthStart] || 1;
+    const endIndex = qualitySps.monthEnd || monthOptionIndexMap[qualityObjectivesMonthEnd] || 12;
     const start = monthOptions[startIndex - 1]?.label || 'Jan';
     const end = monthOptions[endIndex - 1]?.label || 'Dec';
     return `${start}-${end} ${qualitySpsYear}`;
@@ -1299,16 +1286,16 @@ const TabReports = (props) => {
   const formatSpsQty = (value) => {
     const num = Number(value || 0);
     if (!Number.isFinite(num)) return '';
-    return num.toLocaleString('id-ID', { maximumFractionDigits: 0 });
+    return num.toLocaleString('id-ID', { maximumFractionDigits: 3 });
   };
   const formatSpsPercent = (value) => {
     const num = Number(value || 0);
     if (!Number.isFinite(num)) return '';
-    return `${Math.round(num)}%`;
+    return `${num.toLocaleString('id-ID', { maximumFractionDigits: 1 })}%`;
   };
   const renderQualitySpsValue = (month, key) => {
     if (!month?.hasData) return '';
-    if (key === 'incomingQty' || key === 'dnOrderQty') return formatSpsQty(month[key]);
+    if (key === 'incomingQty' || key === 'poOrderQty') return formatSpsQty(month[key]);
     if (key === 'percent') return formatSpsPercent(month.percent);
     if (key === 'status') return month.status || '';
     return '';
@@ -1318,13 +1305,13 @@ const TabReports = (props) => {
     if (!normalized) return '';
     return normalized.includes('tidak') ? 'quality-sps-status-bad' : 'quality-sps-status-good';
   };
-  const renderQualitySpsTable = () => (
+  const renderQualitySpsTable = ({ unit, months, avgIncoming, avgPoOrder, avgPercent, avgStatus }) => (
     <div className="quality-sps-table-wrap">
       <table className="quality-sps-table">
         <thead>
           <tr>
-            <th>SPS</th>
-            {qualitySpsMonths.map((month) => (
+            <th>{qualitySpsSupplierCode || 'Semua Supplier'}</th>
+            {months.map((month) => (
               <th key={`sps-head-${month.key || month.month}`}>{month.label}</th>
             ))}
             <th>AVG</th>
@@ -1332,37 +1319,65 @@ const TabReports = (props) => {
         </thead>
         <tbody>
           <tr>
-            <td>Total Incoming (Pcs)</td>
-            {qualitySpsMonths.map((month) => (
+            <td>Incoming RN {unit && `(${unit})`}</td>
+            {months.map((month) => (
               <td key={`sps-incoming-${month.key || month.month}`} className="quality-sps-number">{renderQualitySpsValue(month, 'incomingQty')}</td>
             ))}
-            <td className="quality-sps-number">{qualitySps.avgIncoming ? formatSpsQty(qualitySps.avgIncoming) : ''}</td>
+            <td className="quality-sps-number">{avgStatus ? formatSpsQty(avgIncoming) : ''}</td>
           </tr>
           <tr>
-            <td>Total DN Order (Pcs)</td>
-            {qualitySpsMonths.map((month) => (
-              <td key={`sps-dn-${month.key || month.month}`} className="quality-sps-number">{renderQualitySpsValue(month, 'dnOrderQty')}</td>
+            <td>Total Qty PO {unit && `(${unit})`}</td>
+            {months.map((month) => (
+              <td key={`sps-po-${month.key || month.month}`} className="quality-sps-number">{renderQualitySpsValue(month, 'poOrderQty')}</td>
             ))}
-            <td className="quality-sps-number">{qualitySps.avgDnOrder ? formatSpsQty(qualitySps.avgDnOrder) : ''}</td>
+            <td className="quality-sps-number">{avgStatus ? formatSpsQty(avgPoOrder) : ''}</td>
           </tr>
           <tr>
             <td>%</td>
-            {qualitySpsMonths.map((month) => (
+            {months.map((month) => (
               <td key={`sps-percent-${month.key || month.month}`} className="quality-sps-percent">{renderQualitySpsValue(month, 'percent')}</td>
             ))}
-            <td className="quality-sps-percent">{qualitySps.avgStatus ? formatSpsPercent(qualitySps.avgPercent) : ''}</td>
+            <td className="quality-sps-percent">{avgStatus ? formatSpsPercent(avgPercent) : ''}</td>
           </tr>
           <tr>
             <td>Hasil Target<br />100% +/-20%</td>
-            {qualitySpsMonths.map((month) => (
+            {months.map((month) => (
               <td key={`sps-status-${month.key || month.month}`} className={`quality-sps-status ${getQualitySpsStatusClass(renderQualitySpsValue(month, 'status'))}`}>{renderQualitySpsValue(month, 'status')}</td>
             ))}
-            <td className={`quality-sps-status ${getQualitySpsStatusClass(qualitySps.avgStatus)}`}>{qualitySps.avgStatus || ''}</td>
+            <td className={`quality-sps-status ${getQualitySpsStatusClass(avgStatus)}`}>{avgStatus || ''}</td>
           </tr>
         </tbody>
       </table>
     </div>
   );
+  const renderQualitySpsChart = ({ unit, months }, print = false) => {
+    const unitSuffix = unit ? ` (${unit})` : '';
+    const chartRows = months.map((month) => ({
+      label: month.label,
+      incomingQty: month.hasData ? month.incomingQty : null,
+      poOrderQty: month.hasData ? month.poOrderQty : null,
+      percent: month.hasData ? month.percent : null,
+    }));
+    return (
+      <ComposedChart data={chartRows} width={print ? 980 : undefined} height={print ? 250 : undefined} margin={{ top: 20, right: 12, bottom: 10, left: 8 }}>
+        <CartesianGrid stroke="#e2e8f0" vertical={false} />
+        <XAxis dataKey="label" tick={{ fontSize: 10, fill: '#334155' }} interval={0} axisLine={{ stroke: '#94a3b8' }} tickLine={{ stroke: '#94a3b8' }} />
+        <YAxis yAxisId="qty" width={75} tick={{ fontSize: 10, fill: '#334155' }} tickFormatter={(value) => Number(value || 0).toLocaleString('id-ID')} axisLine={{ stroke: '#94a3b8' }} tickLine={{ stroke: '#94a3b8' }} />
+        <YAxis yAxisId="percent" width={46} orientation="right" domain={[0, 120]} tick={{ fontSize: 10, fill: '#334155' }} tickFormatter={(value) => `${value}%`} axisLine={{ stroke: '#94a3b8' }} tickLine={{ stroke: '#94a3b8' }} />
+        <Tooltip formatter={(value, name) => {
+          if (name === '%') return [formatSpsPercent(value), name];
+          return [Number(value || 0).toLocaleString('id-ID'), name];
+        }} />
+        {!print && <Legend verticalAlign="bottom" height={28} wrapperStyle={{ fontSize: 10, color: '#334155' }} />}
+        <Bar yAxisId="qty" dataKey="incomingQty" name={`Incoming RN${unitSuffix}`} isAnimationActive={false} fill="#2563eb" barSize={22} />
+        <Bar yAxisId="qty" dataKey="poOrderQty" name={`Total Qty PO${unitSuffix}`} isAnimationActive={false} fill="#f97316" barSize={22} />
+        <Line yAxisId="percent" type="monotone" dataKey="percent" name="%" isAnimationActive={false} stroke="#475569" strokeWidth={2.2} dot={{ r: 3, fill: '#475569' }} connectNulls={false}>
+          <LabelList dataKey="percent" position="top" formatter={(value) => (value ? formatSpsPercent(value) : '')} fill="#111827" fontSize={10} fontWeight={700} />
+        </Line>
+      </ComposedChart>
+    );
+  };
+
   const renderQualitySpsSignatures = () => (
     <div className="quality-sps-signatures">
       <table>
@@ -1820,34 +1835,66 @@ const TabReports = (props) => {
                                       <FileText size={16} /> Detail Jadwal Performa
                                     </div>
                                     <div className="overflow-x-auto">
-                                      <table className="min-w-full text-xs">
+                                      <table className="min-w-[1480px] w-full table-auto whitespace-nowrap text-[11px]">
                                         <thead className="bg-slate-100 text-slate-700">
                                           <tr>
-                                            <th className="p-2 text-left">PO</th>
-                                            <th className="p-2 text-left">Item</th>
-                                            <th className="p-2 text-right">SNP</th>
-                                            <th className="p-2 text-left">Tgl Rencana</th>
-                                            <th className="p-2 text-left">Tgl Tiba</th>
-                                            <th className="p-2 text-right">Qty Jadwal</th>
-                                            <th className="p-2 text-right">Qty Terima Jadwal</th>
-                                            <th className="p-2 text-left">Status</th>
+                                            <th className="p-1.5 text-left">PO</th>
+                                            <th className="p-1.5 text-left">Item</th>
+                                            <th className="p-1.5 text-right">SNP</th>
+                                            <th className="p-1.5 text-left">Tgl Rencana</th>
+                                            <th className="p-1.5 text-left">Tgl Tiba</th>
+                                            <th className="p-1.5 text-left">RN / Surat Jalan</th>
+                                            <th className="p-1.5 text-right">Qty Jadwal</th>
+                                            <th className="p-1.5 text-right">Qty Terima</th>
+                                            <th className="p-1.5 text-right">Pack</th>
+                                            <th className="p-1.5 text-right">Rata2/Pack</th>
+                                            <th className="p-1.5 text-right">% SNP</th>
+                                            <th className="p-1.5 text-center">Hasil</th>
+                                            <th className="p-1.5 text-left">Status</th>
                                           </tr>
                                         </thead>
                                         <tbody>
-                                          {schedules.slice(0, 100).map((row) => (
-                                            <tr key={`${supplierKey}-${row.id}-${row.poNumber}-${row.itemCode}`} className="border-t border-slate-100">
-                                              <td className="p-2 font-semibold text-slate-800">{row.poNumber || '-'}</td>
-                                              <td className="p-2">{row.itemCode || '-'}</td>
-                                              <td className="p-2 text-right">{Number(row.snp || 0) > 0 ? formatQuantity(row.snp) : '-'}</td>
-                                              <td className="p-2">{formatPrintDate(row.requestDate)}</td>
-                                              <td className="p-2">{row.arrivalDate ? formatPrintDate(row.arrivalDate) : '-'}</td>
-                                              <td className="p-2 text-right">{formatQuantity(row.requestQty)}</td>
-                                              <td className="p-2 text-right">{formatQuantity(row.receivedQty)}</td>
-                                              <td className="p-2">{row.status || '-'}</td>
-                                            </tr>
-                                          ))}
+                                          {schedules.slice(0, 100).flatMap((row) => {
+                                            const receiptRows = Array.isArray(row.receipts) ? row.receipts : [];
+                                            const rowKey = `${supplierKey}-${row.id}-${row.poNumber}-${row.itemCode}`;
+                                            const arrivals = receiptRows.length > 0 ? receiptRows : [null];
+                                            return arrivals.map((receipt, receiptIndex) => {
+                                              const unit = receipt?.unit || row.unit || '';
+                                              const normalizedUnit = String(unit).trim().toLowerCase();
+                                              const isKg = ['kg', 'kgs', 'kilogram', 'kilograms', 'berat'].includes(normalizedUnit);
+                                              const snp = Number(receipt?.snp ?? row.snp ?? 0);
+                                              const percentLabel = receipt?.snpPercent === null || receipt?.snpPercent === undefined
+                                                ? '-'
+                                                : `${Number(receipt.snpPercent).toLocaleString('id-ID', { maximumFractionDigits: 2 })}%`;
+                                              const resultLabel = receipt?.snpMatch === null || receipt?.snpMatch === undefined
+                                                ? '-'
+                                                : receipt.snpMatch ? 'Sesuai' : 'Tidak sesuai';
+                                              const resultClass = receipt?.snpMatch === true
+                                                ? 'bg-emerald-100 text-emerald-700'
+                                                : receipt?.snpMatch === false
+                                                  ? 'bg-rose-100 text-rose-700'
+                                                  : 'bg-slate-100 text-slate-500';
+                                              return (
+                                                <tr key={`${rowKey}-${receipt?.rnNumber || 'none'}-${receiptIndex}`} className={`border-t border-slate-200 ${receiptIndex % 2 === 1 ? 'bg-indigo-50/20' : 'bg-white'}`}>
+                                                  <td className="p-1.5 font-semibold text-slate-800">{row.poNumber || '-'}</td>
+                                                  <td className="p-1.5">{row.itemCode || '-'}</td>
+                                                  <td className="p-1.5 text-right">{snp > 0 ? `${formatQuantity(snp)}${unit ? ` ${unit}` : ''}` : '-'}</td>
+                                                  <td className="p-1.5">{formatPrintDate(row.requestDate)}</td>
+                                                  <td className="p-1.5">{formatPrintDate(receipt?.arrivalDate || row.arrivalDate)}</td>
+                                                  <td className="p-1.5">{receipt ? `${receipt.rnNumber || '-'} / ${receipt.doNumber || '-'}` : '-'}</td>
+                                                  <td className="p-1.5 text-right">{formatQuantity(row.requestQty)}</td>
+                                                  <td className="p-1.5 text-right font-semibold">{formatQuantity(receipt?.scheduleReceivedQty ?? row.receivedQty)}{unit ? ` ${unit}` : ''}</td>
+                                                  <td className="p-1.5 text-right">{Number(receipt?.packageCount || 0) > 0 ? `${formatQuantity(receipt.packageCount)} pack` : '-'}</td>
+                                                  <td className="p-1.5 text-right">{Number(receipt?.packageCount || 0) > 0 ? `${formatQuantity(receipt.qtyPerPackage)}${unit ? ` ${unit}` : ''}` : '-'}</td>
+                                                  <td className="p-1.5 text-right font-semibold">{percentLabel}{receipt ? ` (${isKg ? '85–115' : '100'})` : ''}</td>
+                                                  <td className="p-1.5 text-center"><span className={`inline-flex rounded-full px-2 py-0.5 font-semibold ${resultClass}`}>{resultLabel}</span></td>
+                                                  <td className="p-1.5">{row.status || '-'}</td>
+                                                </tr>
+                                              );
+                                            });
+                                          })}
                                           {schedules.length === 0 && (
-                                            <tr><td colSpan={8} className="p-4 text-center text-slate-500">Tidak ada jadwal pada periode ini.</td></tr>
+                                            <tr><td colSpan={13} className="p-4 text-center text-slate-500">Tidak ada jadwal pada periode ini.</td></tr>
                                           )}
                                         </tbody>
                                       </table>
@@ -1940,7 +1987,7 @@ const TabReports = (props) => {
                                 </div>
                                 <div>
                                   <dt className="font-bold text-slate-900">Score SNP</dt>
-                                  <dd>Persentase input penerimaan yang rata-rata qty per packing-nya sesuai SNP item. Item Kg memakai toleransi ±25%. Data lama tanpa total packing memakai penilaian per baris RN.</dd>
+                                  <dd>Persentase input item RN yang rata-rata qty per packing-nya sesuai SNP item. Input manual dihitung satu pemeriksaan per item berdasarkan Total Packing; setiap scan Inbound Card dihitung sebagai satu packing. Item Kg memakai toleransi ±15%. Data lama tanpa Total Packing dinilai per baris RN.</dd>
                                 </div>
                               </dl>
                             </div>
@@ -2140,7 +2187,7 @@ const TabReports = (props) => {
                           <th className="text-right p-3">Terlambat</th>
                           <th className="text-right p-3">Terlalu Awal</th>
                           <th className="text-right p-3">Menunggu</th>
-                          <th className="text-right p-3">SNP Tidak Sesuai<br/><span className="text-[10px] font-normal text-slate-500">Khusus Kg ±25%</span></th>
+                          <th className="text-right p-3">SNP Tidak Sesuai<br/><span className="text-[10px] font-normal text-slate-500">Khusus Kg ±15%</span></th>
                           <th className="text-center p-3">Packing/SNP %</th>
                           <th className="text-center p-3">Terpenuhi</th>
                         </tr>
@@ -2302,7 +2349,7 @@ const TabReports = (props) => {
                               <div className="text-2xl font-bold text-amber-700">{sup.packingScore === null || sup.packingScore === undefined ? '-' : `${sup.packingScore}%`}</div>
                               <div className="text-[10px] text-amber-500 uppercase tracking-wide font-bold text-center leading-tight">Packing/<br/>SNP</div>
                               <div className="mt-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[9px] font-semibold text-amber-700">
-                                Khusus Kg: toleransi &plusmn;25%
+                                Khusus Kg: toleransi &plusmn;15%
                               </div>
                             </div>
                             <div className="kpi-tile kpi-tile--rating">
@@ -2316,6 +2363,10 @@ const TabReports = (props) => {
                     })()}
                   </div>
                 </div>
+              )}
+
+              {reportTab === 'daily-stock-summary' && canViewReport && (
+                <TabDailyStockSummary apiFetch={apiFetch} />
               )}
 
               {reportTab === 'stock-coverage' && canViewReport && (
@@ -2355,7 +2406,7 @@ const TabReports = (props) => {
                   </div>
                   <div className="bg-white rounded-lg border overflow-x-auto">
                     <div className="border-b border-slate-200 bg-amber-50 px-4 py-2 text-[11px] font-semibold text-amber-700">
-                      Catatan: kolom SNP Tidak Sesuai memakai toleransi khusus item Kg sebesar ±25%.
+                      Catatan: kolom SNP Tidak Sesuai memakai toleransi khusus item Kg sebesar ±15%.
                     </div>
                     <table className="min-w-full text-sm">
                       <thead className="bg-slate-100">
@@ -4129,12 +4180,12 @@ const TabReports = (props) => {
 
               {reportTab === 'sasaran-mutu' && canViewReport && (
                 <div className="bg-white rounded-xl shadow-sm border p-4 report-print-scope quality-sps-report">
-                  <div className="flex items-center justify-between mb-4">
+                  <div className="flex items-center justify-between mb-4 print:hidden">
                     <h3 className="font-bold text-slate-900 flex items-center gap-2"><CheckCircle size={18}/> Laporan Sasaran Mutu</h3>
                     <div className="flex gap-2 items-center print:hidden">
                       <button onClick={fetchQualityObjectivesReport} className="bg-slate-700 hover:bg-slate-600 text-white px-3 py-1 rounded text-xs">Refresh</button>
-                      <button onClick={handleExportQualityObjectivesExcel} className="bg-emerald-500 hover:bg-emerald-600 text-white px-3 py-1 rounded text-xs">Excel</button>
-                      <button onClick={() => handlePrintReport('landscape')} className="bg-blue-500 hover:bg-blue-600 text-white px-3 py-1 rounded text-xs">PDF Landscape</button>
+                      <button onClick={handleExportQualityObjectivesExcel} disabled={reportLoading || !qualityUnitReports.length} className="bg-emerald-500 hover:bg-emerald-600 text-white px-3 py-1 rounded text-xs disabled:opacity-50">Excel</button>
+                      <button onClick={() => handlePrintReport('landscape')} disabled={reportLoading || !qualityUnitReports.length} className="bg-blue-500 hover:bg-blue-600 text-white px-3 py-1 rounded text-xs disabled:opacity-50">PDF Landscape</button>
                     </div>
                   </div>
                   <div className="grid grid-cols-1 md:grid-cols-6 gap-3 mb-4 print:hidden">
@@ -4190,63 +4241,52 @@ const TabReports = (props) => {
                     </div>
                   </div>
 
-                  <div className="quality-sps-sheet">
-                    <div className="quality-sps-header">
-                      <div className="quality-sps-brand">
-                        <img src={logoPrl} alt="PT. Matra Roda Piranti" />
-                        <div className="quality-sps-company">PT. Matra Roda Piranti</div>
-                        <div className="quality-sps-dept">Production Planning & Inventory Control</div>
-                      </div>
-                      <div className="quality-sps-title">
-                        <div>SASARAN MUTU PPIC</div>
-                        <span>TAHUN {qualitySpsYear}</span>
-                      </div>
-                      <div className="quality-sps-meta">
-                        <div className="quality-sps-meta-row">
-                          <span>Supplier</span>
-                          <b>{qualitySpsSupplierLabel}</b>
+                  {reportLoading ? (
+                    <div className="py-8 text-center text-sm text-slate-500">Memuat laporan sasaran mutu...</div>
+                  ) : qualityUnitReports.length === 0 && (
+                    <div className="py-8 text-center text-sm text-slate-500">Tidak ada data PO pada periode ini.</div>
+                  )}
+                  {!reportLoading && qualityUnitReports.map((report) => (
+                    <section className="quality-sps-sheet" key={report.unit ?? 'missing-unit'}>
+                      <div className="quality-sps-header">
+                        <div className="quality-sps-brand">
+                          <img src={logoPrl} alt="PT. Matra Roda Piranti" />
+                          <div className="quality-sps-company">PT. Matra Roda Piranti</div>
+                          <div className="quality-sps-dept">Production Planning & Inventory Control</div>
                         </div>
-                        <div className="quality-sps-meta-row">
-                          <span>Periode</span>
-                          <b>{qualityMonthRangeText}</b>
+                        <div className="quality-sps-title">
+                          <div>SASARAN MUTU PPIC</div>
+                          <span>TAHUN {qualitySpsYear} · {report.unit || 'Satuan belum diisi'}</span>
+                        </div>
+                        <div className="quality-sps-meta">
+                          <div className="quality-sps-meta-row">
+                            <span>Supplier</span>
+                            <b>{qualitySpsSupplierLabel}</b>
+                          </div>
+                          <div className="quality-sps-meta-row">
+                            <span>Periode</span>
+                            <b>{qualityMonthRangeText}</b>
+                          </div>
                         </div>
                       </div>
-                    </div>
-
-                    {reportLoading ? (
-                      <div className="py-8 text-center text-sm text-slate-500">Memuat laporan sasaran mutu...</div>
-                    ) : (
-                      <>
-                        {renderQualitySpsTable()}
-                        <div className="quality-sps-chart">
-                          <SafeResponsiveContainer>
-                            <ComposedChart data={qualitySpsChartRows} margin={{ top: 18, right: 42, bottom: 34, left: 10 }}>
-                              <CartesianGrid stroke="#e2e8f0" vertical={false} />
-                              <XAxis dataKey="label" tick={{ fontSize: 10, fill: '#334155' }} interval={0} axisLine={{ stroke: '#94a3b8' }} tickLine={{ stroke: '#94a3b8' }} />
-                              <YAxis yAxisId="qty" tick={{ fontSize: 10, fill: '#334155' }} tickFormatter={(value) => Number(value || 0).toLocaleString('id-ID')} axisLine={{ stroke: '#94a3b8' }} tickLine={{ stroke: '#94a3b8' }} />
-                              <YAxis yAxisId="percent" orientation="right" domain={[0, 120]} tick={{ fontSize: 10, fill: '#334155' }} tickFormatter={(value) => `${value}%`} axisLine={{ stroke: '#94a3b8' }} tickLine={{ stroke: '#94a3b8' }} />
-                              <Tooltip formatter={(value, name) => {
-                                if (name === '%') return [`${Number(value || 0).toFixed(0)}%`, name];
-                                return [Number(value || 0).toLocaleString('id-ID'), name];
-                              }} />
-                              <Legend verticalAlign="bottom" height={28} wrapperStyle={{ fontSize: 10, color: '#334155' }} />
-                              <Bar yAxisId="qty" dataKey="incomingQty" name="Total Incoming (Pcs)" fill="#2563eb" barSize={22}>
-                                <LabelList dataKey="incomingQty" position="insideBottom" angle={-90} formatter={(value) => (value ? formatSpsQty(value) : '')} fill="#ffffff" fontSize={10} />
-                              </Bar>
-                              <Bar yAxisId="qty" dataKey="dnOrderQty" name="Total DN Order (Pcs)" fill="#f97316" barSize={22}>
-                                <LabelList dataKey="dnOrderQty" position="insideBottom" angle={-90} formatter={(value) => (value ? formatSpsQty(value) : '')} fill="#ffffff" fontSize={10} />
-                              </Bar>
-                              <Line yAxisId="percent" type="monotone" dataKey="percent" name="%" stroke="#475569" strokeWidth={2.2} dot={{ r: 3, fill: '#475569' }} connectNulls={false}>
-                                <LabelList dataKey="percent" position="top" formatter={(value) => (value ? `${Math.round(value)}%` : '')} fill="#111827" fontSize={10} fontWeight={700} />
-                              </Line>
-                            </ComposedChart>
-                          </SafeResponsiveContainer>
+                      <p className="quality-sps-basis mb-2 text-xs text-slate-600">
+                        Periode mengikuti tanggal PO. Persentase dihitung dari Incoming RN terkait PO dibagi Qty PO per satuan.
+                      </p>
+                      {renderQualitySpsTable(report)}
+                      <div className="quality-sps-chart screen-only">
+                        <SafeResponsiveContainer>{renderQualitySpsChart(report)}</SafeResponsiveContainer>
+                      </div>
+                      <div className="quality-sps-chart quality-sps-print-chart print-only">
+                        {renderQualitySpsChart(report, true)}
+                        <div className="quality-sps-print-legend">
+                          <span>Incoming RN</span>
+                          <span>Total Qty PO</span>
+                          <span>Persentase</span>
                         </div>
-                        {renderQualitySpsSignatures()}
-                      </>
-                    )}
-                  </div>
-                  <div className="report-page-footer print-only" />
+                      </div>
+                      {renderQualitySpsSignatures()}
+                    </section>
+                  ))}
                 </div>
               )}
 
@@ -5000,6 +5040,10 @@ const TabReports = (props) => {
                   scheduleLoading={scheduleLoading}
                   masterVendors={masterVendors}
                 />
+              )}
+
+              {reportTab === 'incoming-report' && canViewReport && (
+                <TabIncomingReport apiFetch={apiFetch} />
               )}
 
             </div>

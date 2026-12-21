@@ -1,6 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { AlertTriangle, CheckCircle, ChevronDown, Eye, EyeOff, FileSpreadsheet, Plus, Play, Printer, Sparkles, Upload } from 'lucide-react';
 import logoPrl from '../assets/kop-mrp.png';
+import StockOpnameTags from './StockOpnameTags';
+import { formatMasterLocationLabel } from '../utils/masterLocation';
 
 const STOCK_OPNAME_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
@@ -93,6 +96,7 @@ const TabStockOpname = (props) => {
   const [finalizing, setFinalizing] = useState(false);
   const [showPrint, setShowPrint] = useState(false);
   const [printMode, setPrintMode] = useState('report');
+  const isTagPrint = printMode === 'tag';
   const [blankoScope, setBlankoScope] = useState('warehouse');
   const [blankoTarget, setBlankoTarget] = useState('');
   const [tallyScope, setTallyScope] = useState('warehouse');
@@ -121,13 +125,7 @@ const TabStockOpname = (props) => {
     const typeLabel = getProcessLocationTypeLabel(location);
     return typeLabel === 'Production Line' || typeLabel === 'Work Center';
   };
-  const getProcessLocationLabel = (location) => {
-    if (!location) return '-';
-    const typeLabel = getProcessLocationTypeLabel(location);
-    const laneLabel = String(location.fifo_lane || location.fifoLane || '').trim();
-    const labelParts = [location.id, typeLabel, laneLabel].filter(Boolean);
-    return labelParts.join(' - ');
-  };
+  const getProcessLocationLabel = (location) => formatMasterLocationLabel(location) || '-';
   const getWarehouseLocationTypeLabel = (location) => {
     const raw = String(
       location?.line_description
@@ -139,17 +137,8 @@ const TabStockOpname = (props) => {
     if (/warehouse/i.test(raw)) return 'Warehouse';
     return raw;
   };
-  const getLocationTargetLabel = (location) => {
-    if (!location) return '-';
-    const parts = [location.id, getProcessLocationTypeLabel(location), location.fifo_lane || location.machine_note || ''].filter(Boolean);
-    return parts.join(' - ');
-  };
-  const getSessionLocationLabel = (location) => {
-    if (!location) return '-';
-    const locationId = String(location.id || '').trim();
-    const locationName = String(location.name || location.location_name || location.line_description || location.lineDescription || '').trim();
-    return [locationId, locationName].filter(Boolean).join(' - ');
-  };
+  const getLocationTargetLabel = getProcessLocationLabel;
+  const getSessionLocationLabel = getProcessLocationLabel;
   const getStockOpnameScopeLabel = (value, fallbackName = '') => {
     if (isAllStockOpnameLocation(value)) return ALL_STOCK_OPNAME_LOCATION_LABEL;
     const location = masterLocationById.get(normalizeValue(value));
@@ -360,10 +349,10 @@ const TabStockOpname = (props) => {
     [tallyTargetOptions, tallyTarget],
   );
   const printTitle = printMode === 'blanko' ? 'BLANKO STOCK OPNAME' : 'LAPORAN HITUNGAN FISIK';
-  const printScopeLabel = printMode === 'blanko'
+  const printScopeLabel = printMode === 'blanko' || isTagPrint
     ? (blankoScope === 'wip' ? 'SO WIP / Line / Work Center' : 'SO Gudang')
     : '';
-  const printTargetLabel = printMode === 'blanko' ? (selectedBlankoTarget?.label || '') : '';
+  const printTargetLabel = printMode === 'blanko' || isTagPrint ? selectedBlankoTarget?.label || '' : '';
 
   const loadSessions = async () => {
     setSessionsLoading(true);
@@ -422,7 +411,15 @@ const TabStockOpname = (props) => {
           locationName: row.location_name || row.locationName || row.line_production || row.lineProduction || row.location_id || row.locationId || '',
           locationId: row.locationId || row.location_id || '',
           lineProduction: row.line_production || row.lineProduction || '',
+          plantId: row.plantId || row.plant_id || '',
+          plantName: row.plantName || row.plant_name || '',
+          bomParentCodes: row.bomParentCodes || row.bom_parent_codes || '',
           unit: row.unit || '',
+          model: row.model || '',
+          supplierName: row.supplierName || '',
+          itemStatus: row.itemStatus || row.item_status || '',
+          snapshotTagCount: row.snapshotTagCount,
+          tagPackQty: Number(row.tagPackQty || 0),
           snp,
           price: Number(row.price || 0),
           bookQty,
@@ -582,6 +579,18 @@ const TabStockOpname = (props) => {
     () => filterRowsByTarget(computedRows, blankoScope, selectedBlankoTarget?.value),
     [computedRows, blankoScope, selectedBlankoTarget, masterLocationById],
   );
+  const tagRows = useMemo(() => {
+    if (!isTagPrint || !selectedBlankoTarget) return [];
+    // Lot scans can coexist with the original item-level snapshot.
+    const itemSnapshots = new Set(blankoRows.filter((row) => !row.lotNo).map((row) => row.itemCode));
+    return blankoRows
+      .filter((row) => row.snapshotQty > 0 && (!row.lotNo || !itemSnapshots.has(row.itemCode)))
+      .map((row) => ({
+        ...row,
+        tagCount: row.snapshotTagCount ?? (row.tagPackQty > 0 ? Math.ceil(row.snapshotQty / row.tagPackQty) : 1),
+      }));
+  }, [isTagPrint, selectedBlankoTarget, blankoRows]);
+  const totalTags = tagRows.reduce((sum, row) => sum + row.tagCount, 0);
   const tallyRows = useMemo(
     () => filterRowsByTarget(computedRows, tallyScope, selectedTallyTarget?.value),
     [computedRows, tallyScope, selectedTallyTarget, masterLocationById],
@@ -1255,6 +1264,14 @@ const TabStockOpname = (props) => {
     setShowPrint(true);
   };
 
+  const handleOpenPrintTags = () => {
+    if (!guardActionRowsReady('Print Tag')) return;
+    setPrintMode('tag');
+    setBlankoScope(tallyScope);
+    setBlankoTarget(selectedTallyTarget?.value || '');
+    setShowPrint(true);
+  };
+
   const handleOpenPrintBlankoFromTallyTarget = () => {
     if (!guardActionRowsReady('Print Blanko Target')) return;
     if (!selectedTallyTarget) {
@@ -1268,20 +1285,25 @@ const TabStockOpname = (props) => {
   };
 
   const handlePrintCurrentView = () => {
-    if (printMode === 'blanko' && !selectedBlankoTarget) {
+    if ((printMode === 'blanko' || isTagPrint) && !selectedBlankoTarget) {
       notifyActionBlocked('Pilih target terlebih dahulu: pilih Kategori SO, lalu pilih Warehouse/Location untuk SO Gudang atau Production Line/Work Center untuk SO WIP / Line / Work Center.');
       return;
     }
+    if (isTagPrint && !totalTags) return;
     if (typeof document === 'undefined') return;
     if (!document.getElementById('stockopname-print-page-style')) {
       const pageStyle = document.createElement('style');
       pageStyle.id = 'stockopname-print-page-style';
-      pageStyle.textContent = '@page { size: A4 portrait; margin: 8mm 10mm 42mm 10mm; }';
+      pageStyle.textContent = isTagPrint
+        ? '@page { size: A4 portrait; margin: 8mm 12mm; }'
+        : '@page { size: A4 portrait; margin: 8mm 10mm 42mm 10mm; }';
       document.head.appendChild(pageStyle);
     }
     document.body.classList.add('stockopname-print-active');
     window.requestAnimationFrame(() => window.print());
   };
+
+  const renderPrintModal = (modal) => isTagPrint ? createPortal(modal, document.body) : modal;
 
   return (
     <div className="space-y-6">
@@ -1609,6 +1631,13 @@ const TabStockOpname = (props) => {
             >
               <Printer size={12} />
               Print Blanko
+            </button>
+            <button
+              type="button"
+              onClick={handleOpenPrintTags}
+              className={getToolbarActionClassName(!selectedSessionId || itemsLoading || computedRows.length === 0)}
+            >
+              <Printer size={14} /> Print Tag
             </button>
             <button
               type="button"
@@ -1969,16 +1998,17 @@ const TabStockOpname = (props) => {
         )}
       </div>
 
-      {showPrint && (
-        <div className="stockopname-print-scope fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 print:static print:bg-white print:p-0 print:items-start print:justify-start">
+      {showPrint && renderPrintModal(
+        <div className={`stockopname-print-scope fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 print:static print:bg-white print:p-0 print:items-start print:justify-start ${isTagPrint ? 'stockopname-tag-print-scope' : ''}`}>
           <div className="bg-white rounded-xl shadow-2xl w-full max-w-5xl flex flex-col max-h-[90vh] overflow-hidden print:shadow-none print:rounded-none print:max-h-none">
             <div className="p-4 border-b flex justify-between items-center print:hidden">
               <div className="text-sm font-semibold">
-                {printMode === 'blanko' ? 'Blanko Stock Opname' : 'Laporan Hitungan Fisik'}
+                {isTagPrint ? 'Tag Stock Opname' : printMode === 'blanko' ? 'Blanko Stock Opname' : 'Laporan Hitungan Fisik'}
               </div>
               <div className="flex items-center gap-2">
                 <button
                   onClick={handlePrintCurrentView}
+                  disabled={isTagPrint && !totalTags}
                   className={`px-3 py-1.5 text-xs border rounded ${
                     printMode === 'blanko' && !selectedBlankoTarget
                       ? 'border-amber-200 bg-amber-50 text-amber-700'
@@ -1991,8 +2021,9 @@ const TabStockOpname = (props) => {
                 <button onClick={() => setShowPrint(false)} className="text-slate-500">Tutup</button>
               </div>
             </div>
-            <div className="p-4 overflow-y-auto bg-slate-50 print:bg-white print:p-0">
-              <div className="bg-white p-4 text-black stockopname-print-sheet">
+            <div className="p-4 overflow-y-auto bg-slate-50 print:bg-white print:p-0 print:overflow-visible">
+              <div className={isTagPrint ? 'bg-white p-4 text-black print:p-0' : 'bg-white p-4 text-black stockopname-print-sheet'}>
+                {!isTagPrint && <>
                 <div className="hidden print:block mb-4">
                   <div className="rounded-2xl border border-slate-300 bg-slate-50 px-4 py-3 shadow-sm">
                     <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
@@ -2053,7 +2084,8 @@ const TabStockOpname = (props) => {
                     Print Date: {new Date().toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' })}
                   </div>
                 </div>
-                {printMode === 'blanko' && (
+                </>}
+                {(printMode === 'blanko' || isTagPrint) && (
                   <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 mb-4 print:hidden">
                     <div className="grid grid-cols-1 md:grid-cols-[220px_1fr] gap-3">
                       <div>
@@ -2100,7 +2132,7 @@ const TabStockOpname = (props) => {
                         <div className="mt-0.5">{printTargetLabel}</div>
                       </div>
                     )}
-                    <div className="hidden print:block mt-4 rounded-xl border border-slate-300 bg-slate-50 p-4">
+                    {!isTagPrint && <div className="hidden print:block mt-4 rounded-xl border border-slate-300 bg-slate-50 p-4">
                       <div className="grid grid-cols-2 gap-4 text-[11px]">
                         <div>
                           <div className="uppercase tracking-wide text-slate-400">Kategori SO</div>
@@ -2119,9 +2151,17 @@ const TabStockOpname = (props) => {
                           <div className="mt-1 font-semibold text-slate-900">{selectedSession?.status || '-'}</div>
                         </div>
                       </div>
-                    </div>
+                    </div>}
                   </div>
                 )}
+                {isTagPrint ? (
+                  <StockOpnameTags
+                    key={`${selectedSessionId}:${blankoScope}:${blankoTarget}:${totalTags}`}
+                    rows={tagRows}
+                    totalTags={totalTags}
+                    targetSelected={Boolean(selectedBlankoTarget)}
+                  />
+                ) : <>
                 {printMode === 'blanko' && !selectedBlankoTarget && (
                   <div className="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-700">
                     Pilih target terlebih dahulu sebelum print blanko.
@@ -2257,6 +2297,7 @@ const TabStockOpname = (props) => {
                     ))}
                   </div>
                 </div>
+                </>}
               </div>
             </div>
           </div>

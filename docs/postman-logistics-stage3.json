@@ -1,0 +1,98 @@
+{
+  "info": {
+    "name": "Monitoring Supplier - Logistics Stage 3",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://localhost:4000" },
+    { "key": "token", "value": "" },
+    { "key": "username", "value": "" },
+    { "key": "password", "value": "" },
+    { "key": "supplierId", "value": "FT" },
+    { "key": "dockId", "value": "" },
+    { "key": "shiftId", "value": "" },
+    { "key": "truckId", "value": "" },
+    { "key": "appointmentId", "value": "" },
+    { "key": "operationId", "value": "" },
+    { "key": "date", "value": "2026-11-19" }
+  ],
+  "auth": {
+    "type": "bearer",
+    "bearer": [{ "key": "token", "value": "{{token}}", "type": "string" }]
+  },
+  "item": [
+    {
+      "name": "01 - Login",
+      "auth": { "type": "noauth" },
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": { "mode": "raw", "raw": "{\n  \"username\": \"{{username}}\",\n  \"password\": \"{{password}}\"\n}" },
+        "url": "{{baseUrl}}/api/auth/login"
+      },
+      "event": [{
+        "listen": "test",
+        "script": { "exec": [
+          "const data = pm.response.json();",
+          "if (data.token) pm.collectionVariables.set('token', data.token);"
+        ] }
+      }]
+    },
+    {
+      "name": "02 - Logistics Config (read-only)",
+      "request": { "method": "GET", "url": "{{baseUrl}}/api/logistics/config" }
+    },
+    {
+      "name": "03 - Cycle Preview (read-only)",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": { "mode": "raw", "raw": "{\n  \"supplierId\": \"{{supplierId}}\",\n  \"orderDate\": \"{{date}}\",\n  \"orderRit\": 1,\n  \"cycle\": \"1-1-1\"\n}" },
+        "url": "{{baseUrl}}/api/logistics/cycle/preview"
+      }
+    },
+    {
+      "name": "04 - List Docks (read-only)",
+      "request": { "method": "GET", "url": "{{baseUrl}}/api/logistics/docks" }
+    },
+    {
+      "name": "05 - List Shifts (read-only)",
+      "request": { "method": "GET", "url": "{{baseUrl}}/api/logistics/shifts" }
+    },
+    {
+      "name": "06 - List Trucks (read-only)",
+      "request": { "method": "GET", "url": "{{baseUrl}}/api/logistics/trucks?supplierId={{supplierId}}" }
+    },
+    {
+      "name": "07 - Available Slots (read-only)",
+      "request": { "method": "GET", "url": "{{baseUrl}}/api/logistics/slots?date={{date}}&dockId={{dockId}}&shiftId={{shiftId}}&durationMinutes=60" }
+    },
+    {
+      "name": "08 - List Appointments (read-only)",
+      "request": { "method": "GET", "url": "{{baseUrl}}/api/logistics/appointments?date={{date}}" }
+    },
+    {
+      "name": "09 - List Operations (read-only)",
+      "request": { "method": "GET", "url": "{{baseUrl}}/api/logistics/operations?date={{date}}" }
+    },
+    {
+      "name": "10 - Create Dock (WRITE - admin)",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": { "mode": "raw", "raw": "{\n  \"dockNumber\": 1,\n  \"name\": \"Dock 1\",\n  \"activityType\": \"both\",\n  \"maxTimeMinutes\": 120,\n  \"capacity\": 1\n}" },
+        "url": "{{baseUrl}}/api/logistics/docks"
+      }
+    },
+    {
+      "name": "11 - Create Shift (WRITE - admin)",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": { "mode": "raw", "raw": "{\n  \"name\": \"Shift 1\",\n  \"startTime\": \"07:00\",\n  \"endTime\": \"16:00\",\n  \"capacity\": 20,\n  \"breaks\": [\n    { \"label\": \"Break 1\", \"startTime\": \"09:30\", \"endTime\": \"09:45\" },\n    { \"label\": \"Istirahat\", \"startTime\": \"11:45\", \"endTime\": \"12:40\" },\n    { \"label\": \"Break 2\", \"startTime\": \"14:30\", \"endTime\": \"14:45\" }\n  ]\n}" },
+        "url": "{{baseUrl}}/api/logistics/shifts"
+      }
+    }
+  ]
+}
+

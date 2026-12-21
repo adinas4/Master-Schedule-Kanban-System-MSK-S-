@@ -1,5 +1,6 @@
 ﻿
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { formatPrlAmount } from '../utils/prlPdf';
 import {
   BarChart3,
   BookOpen,
@@ -29,6 +30,8 @@ import {
 import { QRCodeSVG } from 'qrcode.react';
 import logoPrl from '../assets/kop-mrp.png';
 import SearchableSelectDropdown from '../components/SearchableSelectDropdown';
+import WeeklyDockSchedule from './logistics/WeeklyDockSchedule';
+import SupplierRoutineSchedule from './logistics/SupplierRoutineSchedule';
 
 const TabSupplierPortal = (props) => {
   const {
@@ -44,6 +47,7 @@ const TabSupplierPortal = (props) => {
   const todayIso = new Date().toISOString().slice(0, 10);
   const monthStartIso = `${todayIso.slice(0, 8)}01`;
   const [activeView, setActiveView] = useState(publicMode ? 'dn' : 'po');
+  const [showDockSchedule, setShowDockSchedule] = useState(false);
   const [publicDnInput, setPublicDnInput] = useState(publicDnNumber || '');
 
   const [poDraft, setPoDraft] = useState({ q: '', status: '', start: '', end: '' });
@@ -228,10 +232,14 @@ const TabSupplierPortal = (props) => {
         part_no: row.partNo || row.itemCode || '',
         model: row.model || '-',
         qty_released: Number(row.months?.n || 0),
+        forecast: ['nPlus1', 'nPlus2', 'nPlus3'].map((key, index) => ({
+          label: payload?.monthSlots?.[index + 2]?.monthLabel || '',
+          qty: Number(row.months?.[key] || 0),
+        })),
         uom: row.uom || '-',
-        status: 'active',
+        status: Number(row.months?.n || 0) > 0 ? 'active' : 'forecast',
       }))
-      .filter((row) => Number(row.qty_released || 0) > 0);
+      .filter((row) => row.qty_released > 0 || row.forecast.some((period) => period.qty > 0));
     if (!query) return normalizedRows;
     return normalizedRows.filter((row) => [
       row.prl_number,
@@ -1274,6 +1282,9 @@ const TabSupplierPortal = (props) => {
     { key: 'item', label: 'Item' },
     { key: 'itemName', label: 'Nama Item' },
     { key: 'qty', label: 'Qty Order / Rilis' },
+    { key: 'forecast1', label: 'N+1' },
+    { key: 'forecast2', label: 'N+2' },
+    { key: 'forecast3', label: 'N+3' },
     { key: 'received', label: 'Qty Terima' },
     { key: 'remaining', label: 'Sisa' },
     { key: 'status', label: 'Status' },
@@ -1335,20 +1346,27 @@ const TabSupplierPortal = (props) => {
       item: '-',
       itemName: `${row.line_count ?? 0} line`,
       qty: formatQty(row.total_qty_order),
+      forecast1: '-',
+      forecast2: '-',
+      forecast3: '-',
       received: formatQty(row.total_qty_received),
       remaining: formatQty(row.total_qty_remaining ?? (row.total_qty_order - row.total_qty_received)),
       status: row.status || '-',
     }));
+    const formatForecast = (period) => period ? `${period.label} ${formatPrlAmount(period.qty)}`.trim() : '-';
     const prlExportRows = prlList.map((row) => ({
       type: 'PRL',
       document: row.prl_number || '-',
       period: row.month_label || `${String(row.month_key || '').toUpperCase()} ${row.year || ''}`.trim(),
       item: row.item_code || '-',
       itemName: row.item_name || '-',
-      qty: formatQty(row.qty_released),
+      qty: formatPrlAmount(row.qty_released),
+      forecast1: formatForecast(row.forecast[0]),
+      forecast2: formatForecast(row.forecast[1]),
+      forecast3: formatForecast(row.forecast[2]),
       received: '-',
       remaining: '-',
-      status: 'RILIS',
+      status: row.status === 'active' ? 'RILIS' : 'FORECAST',
     }));
     return [...poExportRows, ...prlExportRows].map((row, index) => ({ no: index + 1, ...row }));
   };
@@ -1683,6 +1701,14 @@ const TabSupplierPortal = (props) => {
         </div>
         )}
       </div>
+
+      {!publicMode && props.canBookDock && <div className="space-y-3">
+        <SupplierRoutineSchedule apiFetch={apiFetch} />
+        <button type="button" aria-expanded={showDockSchedule} onClick={() => setShowDockSchedule((value) => !value)} className="rounded-lg border border-emerald-700 px-3 py-2 text-sm font-semibold text-emerald-800">
+          {showDockSchedule ? 'Tutup Jadwal Dock' : 'Booking Dock Mingguan'}
+        </button>
+        {showDockSchedule && <WeeklyDockSchedule apiFetch={apiFetch} supplier />}
+      </div>}
 
       {publicMode && (
         <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
@@ -2571,7 +2597,7 @@ const TabSupplierPortal = (props) => {
             <div className="flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
               <div>
                 <div className="text-sm font-bold text-slate-900">PRL Rilis Supplier</div>
-                <div className="text-xs text-slate-500">Forecast kebutuhan yang sudah dirilis internal dan tampil sebagai referensi PO/PRL supplier.</div>
+                <div className="text-xs text-slate-500">Qty periode terpilih dan forecast kebutuhan untuk tiga bulan berikutnya.</div>
               </div>
               <div className="text-xs font-semibold text-slate-500">
                 Total {prlTotal} item
@@ -2588,6 +2614,7 @@ const TabSupplierPortal = (props) => {
                     <th className="p-3 text-left">Part No</th>
                     <th className="p-3 text-left">Model</th>
                     <th className="p-3 text-right">Qty Rilis</th>
+                    {[1, 2, 3].map((offset) => <th key={offset} className="p-3 text-right">N+{offset}</th>)}
                     <th className="p-3 text-left">UOM</th>
                     <th className="p-3 text-left">Status</th>
                   </tr>
@@ -2595,19 +2622,19 @@ const TabSupplierPortal = (props) => {
                 <tbody>
                   {prlLoading && (
                     <tr>
-                      <td colSpan={9} className="p-6 text-center text-slate-500">
+                      <td colSpan={12} className="p-6 text-center text-slate-500">
                         <Loader2 size={18} className="animate-spin inline-block mr-2" /> Memuat PRL...
                       </td>
                     </tr>
                   )}
                   {!prlLoading && prlError && (
                     <tr>
-                      <td colSpan={9} className="p-6 text-center text-rose-600">{prlError}</td>
+                      <td colSpan={12} className="p-6 text-center text-rose-600">{prlError}</td>
                     </tr>
                   )}
                   {!prlLoading && !prlError && prlRows.length === 0 && (
                     <tr>
-                      <td colSpan={9} className="p-6 text-center text-slate-500">Belum ada PRL rilis untuk supplier ini.</td>
+                      <td colSpan={12} className="p-6 text-center text-slate-500">Belum ada PRL atau forecast untuk supplier ini.</td>
                     </tr>
                   )}
                   {prlRows.map((row) => (
@@ -2618,11 +2645,17 @@ const TabSupplierPortal = (props) => {
                       <td className="p-3">{row.item_name || '-'}</td>
                       <td className="p-3">{row.part_no || '-'}</td>
                       <td className="p-3">{row.model || '-'}</td>
-                      <td className="p-3 text-right font-semibold">{formatQty(row.qty_released)}</td>
+                      <td className="p-3 text-right font-semibold">{formatPrlAmount(row.qty_released)}</td>
+                      {row.forecast.map((period, index) => (
+                        <td key={index} className="whitespace-nowrap p-3 text-right">
+                          <div className="text-xs text-slate-500">{period.label}</div>
+                          <div className="font-semibold">{formatPrlAmount(period.qty)}</div>
+                        </td>
+                      ))}
                       <td className="p-3">{row.uom || '-'}</td>
                       <td className="p-3">
-                        <span className="rounded-full bg-emerald-50 px-2 py-1 text-xs font-semibold text-emerald-700">
-                          RILIS
+                        <span className={`rounded-full px-2 py-1 text-xs font-semibold ${row.status === 'active' ? 'bg-emerald-50 text-emerald-700' : 'bg-sky-50 text-sky-700'}`}>
+                          {row.status === 'active' ? 'RILIS' : 'FORECAST'}
                         </span>
                       </td>
                     </tr>

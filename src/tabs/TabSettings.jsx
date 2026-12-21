@@ -30,6 +30,7 @@ const TabSettings = ({ apiFetch, user, aiConfigured, aiStatusLoading, refreshAiC
   });
   const [emailLoading, setEmailLoading] = useState(false);
   const [emailSaving, setEmailSaving] = useState(false);
+  const [emailVerifying, setEmailVerifying] = useState(false);
   const [emailError, setEmailError] = useState('');
   const [emailStatus, setEmailStatus] = useState('');
   const [showSmtpPass, setShowSmtpPass] = useState(false);
@@ -170,6 +171,20 @@ const TabSettings = ({ apiFetch, user, aiConfigured, aiStatusLoading, refreshAiC
       setEmailError(err.message || 'Gagal menyimpan pengaturan email.');
     } finally {
       setEmailSaving(false);
+    }
+  };
+
+  const handleVerifyEmailSettings = async () => {
+    setEmailVerifying(true);
+    setEmailError('');
+    setEmailStatus('');
+    try {
+      await apiFetch('/api/settings/email/verify', { method: 'POST' });
+      setEmailStatus('Koneksi dan login SMTP berhasil.');
+    } catch (err) {
+      setEmailError(err.message || 'Uji SMTP gagal.');
+    } finally {
+      setEmailVerifying(false);
     }
   };
 
@@ -398,6 +413,16 @@ const TabSettings = ({ apiFetch, user, aiConfigured, aiStatusLoading, refreshAiC
             >
               <Save size={16} />
               {emailSaving ? 'Menyimpan...' : 'Simpan Email'}
+            </button>
+            <button
+              type="button"
+              onClick={handleVerifyEmailSettings}
+              disabled={emailLoading || emailSaving || emailVerifying}
+              title="Uji koneksi dan login dengan pengaturan tersimpan"
+              className="inline-flex items-center gap-2 rounded-lg border border-slate-200 px-4 py-2 text-sm text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+            >
+              <Mail size={16} />
+              {emailVerifying ? 'Menguji SMTP...' : 'Uji SMTP'}
             </button>
             <button
               type="button"

@@ -31,6 +31,7 @@ import {
   Wand2,
   X as XIcon,
 } from 'lucide-react';
+import { resolvePoLineDeliveryState } from '../utils/poLineStatus.js';
 
 const getCurrentMonthRange = () => {
   const now = new Date();
@@ -93,6 +94,8 @@ const TabInbound = (props) => {
     setInputMode,
     inputMode,
     handleAddPlan,
+    scheduleSaveResult,
+    scheduleSaving,
     newPlan,
     setNewPlan,
     DELIVERY_CYCLES,
@@ -246,7 +249,6 @@ const TabInbound = (props) => {
   const [poLookupIncludePartial, setPoLookupIncludePartial] = useState(true);
   const [poSelectedMeta, setPoSelectedMeta] = useState(null);
   const [poLineOptions, setPoLineOptions] = useState([]);
-  const [poSelectedLineId, setPoSelectedLineId] = useState(null);
   const [poSelectedLineIds, setPoSelectedLineIds] = useState([]);
   const [poLineRemainingOnly, setPoLineRemainingOnly] = useState(false);
   const [poRows, setPoRows] = useState([]);
@@ -289,6 +291,7 @@ const TabInbound = (props) => {
   const initialPoMonthRange = useMemo(() => getCurrentMonthRange(), []);
   const [poFilterStart, setPoFilterStart] = useState(initialPoMonthRange.start);
   const [poFilterEnd, setPoFilterEnd] = useState(initialPoMonthRange.end);
+  const poFilterRangeInvalid = Boolean(poFilterStart && poFilterEnd && poFilterStart > poFilterEnd);
   const [poPage, setPoPage] = useState(1);
   const [poPerPage, setPoPerPage] = useState(20);
   const [poTotalPages, setPoTotalPages] = useState(1);
@@ -1194,6 +1197,7 @@ const TabInbound = (props) => {
         itemCode: selectedLine.item_code || itemCode,
         unit: selectedLine.unit || label?.item?.unit || '',
         qty: suggestedQty,
+        // Satu Inbound Card mewakili satu packing; input manual tetap memakai jumlah fisik.
         packageCount: isInboundCard ? 1 : '',
       });
 
@@ -1611,12 +1615,12 @@ const TabInbound = (props) => {
   }, [getNextBusinessDay]);
 
   const resolvePoLineStatus = (line) => {
-    const qtyOrder = Number(line?.qty_order || line?.qtyOrder || 0);
-    const qtyReceived = Number(line?.qty_received || line?.qtyReceived || 0);
-    const remaining = qtyOrder - qtyReceived;
-    if (remaining <= 0) return { label: 'Closed', className: 'border-emerald-200 bg-emerald-50 text-emerald-700', dot: 'bg-emerald-500' };
-    if (qtyReceived > 0) return { label: 'Partial', className: 'border-amber-200 bg-amber-50 text-amber-700', dot: 'bg-amber-500' };
-    return { label: 'Open', className: 'border-slate-200 bg-white text-slate-600', dot: 'bg-slate-400' };
+    const state = resolvePoLineDeliveryState(line);
+    if (state.key === 'close-over') return { ...state, className: 'border-violet-200 bg-violet-50 text-violet-700', dot: 'bg-violet-500' };
+    if (state.key === 'close-under') return { ...state, className: 'border-teal-200 bg-teal-50 text-teal-700', dot: 'bg-teal-500' };
+    if (state.key === 'closed') return { ...state, className: 'border-emerald-200 bg-emerald-50 text-emerald-700', dot: 'bg-emerald-500' };
+    if (state.key === 'partial') return { ...state, className: 'border-amber-200 bg-amber-50 text-amber-700', dot: 'bg-amber-500' };
+    return { ...state, className: 'border-slate-200 bg-white text-slate-600', dot: 'bg-slate-400' };
   };
 
   const poCategoryTabs = useMemo(() => ([
@@ -1675,7 +1679,7 @@ const TabInbound = (props) => {
     end = poFilterEnd,
     category = poCategoryTab,
   } = {}) => {
-    if (!apiFetch) return;
+    if (!apiFetch || (start && end && start > end)) return;
     setPoLoading(true);
     try {
       const params = new URLSearchParams();
@@ -2222,13 +2226,14 @@ const TabInbound = (props) => {
     const initialSupplier = row?.supplier_code || row?.supplier_id || '';
     setPoSelectedMeta({ poNumber, poDate: null, supplier: initialSupplier || '', autoFromVendor: false });
     setPoLineOptions([]);
-    setPoSelectedLineId(null);
+    setPoSelectedLineIds([]);
     setNewPlan((prev) => ({
       ...prev,
       poNumber,
       supplier: initialSupplier || prev.supplier || '',
       item: '',
       requestQty: '',
+      selectedLines: [],
     }));
     try {
       const detail = await apiFetch(`/api/po/${encodeURIComponent(poNumber)}`);
@@ -2246,33 +2251,27 @@ const TabInbound = (props) => {
       const dailyCapacityValue = vendorMatch ? Number(vendorMatch.daily_capacity_qty ?? vendorMatch.dailyCapacityQty ?? 0) : 0;
       const computedStartDate = computeLeadStartDate(poDateValue, leadTimeValue);
       setPoSelectedMeta({ poNumber, poDate: poDateValue || null, supplier: supplierValue || '', autoFromVendor: Boolean(vendorMatch) });
-      const line = lines[0];
-      const itemCode = line.item_code || line.itemCode || '';
-      const qtyOrder = typeof getPoLineRemainingAfterSchedule === 'function'
-        ? getPoLineRemainingAfterSchedule(line)
-        : (line.qty_remaining ?? line.qtyRemaining ?? line.qty_order ?? line.qtyOrder ?? '');
-      const firstLineId = line.id ?? itemCode;
-      setPoSelectedLineId(firstLineId);
-      setPoSelectedLineIds(firstLineId ? [firstLineId] : []);
+      const eligibleLines = lines.filter((line) => resolveLineQty(line) > 0);
+      const line = eligibleLines.length === 1 ? eligibleLines[0] : null;
+      const itemCode = line?.item_code || line?.itemCode || '';
+      const lineId = line?.id ?? itemCode;
+      setPoSelectedLineIds(lineId ? [lineId] : []);
       setNewPlan((prev) => ({
         ...prev,
         supplier: header?.supplier_id || row?.supplier_code || row?.supplier_id || prev.supplier || '',
         item: itemCode,
-        requestQty: String(qtyOrder ?? ''),
+        requestQty: line ? String(resolveLineQty(line)) : '',
         leadTimeDays: Number.isFinite(leadTimeValue) ? String(leadTimeValue) : (prev.leadTimeDays || ''),
         dailyQty: Number.isFinite(dailyCapacityValue) && dailyCapacityValue > 0 ? String(dailyCapacityValue) : '',
         requestDate: computedStartDate || prev.requestDate,
       }));
-      if (lines.length > 1 && showToastMessage) {
-        showToastMessage(`PO ${poNumber} punya ${lines.length} item. Pilih item yang akan dijadwalkan.`, '', null, 'info');
-      }
     } catch (error) {
       if (showToastMessage) showToastMessage(error.message || 'Gagal memuat detail PO.', '', null, 'error');
     }
   };
 
   const handleSelectPoLine = (line) => {
-    if (!line) return;
+    if (!line || !(resolveLineQty(line) > 0)) return;
     const lineId = line.id ?? line.item_code ?? line.itemCode;
     if (!lineId) return;
     setPoSelectedLineIds((prev) => {
@@ -2301,38 +2300,33 @@ const TabInbound = (props) => {
     })
   ), [poLineOptions, poLineRemainingOnly, resolveLineQty]);
 
+  const eligiblePoLines = useMemo(() => (
+    poLineOptions.filter((line) => resolveLineQty(line) > 0)
+  ), [poLineOptions, resolveLineQty]);
+
   const selectablePoLineIds = useMemo(() => (
-    filteredPoLines
-      .filter((line) => resolveLineQty(line) > 0)
+    eligiblePoLines
       .map((line) => line.id ?? line.item_code ?? line.itemCode)
       .filter(Boolean)
-  ), [filteredPoLines, resolveLineQty]);
+  ), [eligiblePoLines]);
 
   const allPoLinesSelected = selectablePoLineIds.length > 0
     && selectablePoLineIds.every((id) => poSelectedLineIds.includes(id));
   const somePoLinesSelected = selectablePoLineIds.some((id) => poSelectedLineIds.includes(id));
 
-  const selectedLineSummary = useMemo(() => {
-    const selected = poLineOptions.filter((line) => {
+  const selectedPoLines = useMemo(() => (
+    eligiblePoLines.filter((line) => {
       const id = line.id ?? line.item_code ?? line.itemCode;
       return id && poSelectedLineIds.includes(id);
-    });
-    const totalQty = selected.reduce((sum, line) => sum + resolveLineQty(line), 0);
-    return { count: selected.length, totalQty };
-  }, [poLineOptions, poSelectedLineIds, resolveLineQty]);
+    })
+  ), [eligiblePoLines, poSelectedLineIds]);
+  const selectedLineSummary = {
+    count: selectedPoLines.length,
+    totalQty: selectedPoLines.reduce((sum, line) => sum + resolveLineQty(line), 0),
+  };
   const hasSingleSelectedPoLine = poLocked && poLineOptions.length > 0 && selectedLineSummary.count === 1;
-  const showPoLineSummaryOnly = poLocked && poLineOptions.length > 0 && selectedLineSummary.count !== 1;
 
-  const selectedLineForInput = useMemo(() => {
-    if (!poLineOptions.length) return null;
-    const ids = poSelectedLineIds.length > 0 ? poSelectedLineIds : (poSelectedLineId ? [poSelectedLineId] : []);
-    if (!ids.length) return null;
-    const idSet = new Set(ids);
-    return poLineOptions.find((line) => {
-      const id = line.id ?? line.item_code ?? line.itemCode;
-      return id && idSet.has(id);
-    }) || null;
-  }, [poLineOptions, poSelectedLineIds, poSelectedLineId]);
+  const selectedLineForInput = hasSingleSelectedPoLine ? selectedPoLines[0] : null;
 
   const remainingForInput = useMemo(() => {
     if (!selectedLineForInput) return null;
@@ -2383,11 +2377,7 @@ const TabInbound = (props) => {
 
   useEffect(() => {
     if (!poLocked) return;
-    const selectedLines = poLineOptions
-      .filter((line) => {
-        const id = line.id ?? line.item_code ?? line.itemCode;
-        return id && poSelectedLineIds.includes(id);
-      })
+    const selectedLines = selectedPoLines
       .map((line) => ({
         lineId: line.id ?? line.item_code ?? line.itemCode,
         item: line.item_code || line.itemCode || '',
@@ -2397,8 +2387,8 @@ const TabInbound = (props) => {
       .filter((line) => line.item);
     const first = selectedLines[0] || null;
     setNewPlan((prev) => {
-      const nextItem = first?.item || prev.item || '';
-      const nextRequestQty = first ? String(first.qty ?? '') : String(prev.requestQty ?? '');
+      const nextItem = first?.item || '';
+      const nextRequestQty = first ? String(first.qty ?? '') : '';
       const prevSelectedLines = Array.isArray(prev.selectedLines) ? prev.selectedLines : [];
       const isSameLines = prevSelectedLines.length === selectedLines.length
         && prevSelectedLines.every((line, index) => {
@@ -2406,12 +2396,12 @@ const TabInbound = (props) => {
           if (!nextLine) return false;
           return String(line?.lineId ?? '') === String(nextLine.lineId ?? '')
             && String(line?.item ?? '') === String(nextLine.item ?? '')
-            && Number(line?.qty ?? 0) === Number(nextLine.qty ?? 0);
+            && Number(line?.qty ?? 0) === Number(nextLine.qty ?? 0)
+            && Number(line?.packQty ?? 0) === Number(nextLine.packQty ?? 0);
         });
       if (
         isSameLines
         && String(prev.item ?? '') === String(nextItem ?? '')
-        && String(prev.requestQty ?? '') === String(nextRequestQty ?? '')
       ) {
         return prev;
       }
@@ -2422,13 +2412,12 @@ const TabInbound = (props) => {
         requestQty: nextRequestQty,
       };
     });
-  }, [poLocked, poLineOptions, poSelectedLineIds, resolveLineQty, setNewPlan]);
+  }, [poLocked, selectedPoLines, resolveLineQty, setNewPlan]);
 
   const handleClearPoSelection = () => {
     setPoSelectedMeta(null);
     setPoLookupQuery('');
     setPoLineOptions([]);
-    setPoSelectedLineId(null);
     setPoSelectedLineIds([]);
     setPoLineRemainingOnly(false);
     setNewPlan((prev) => ({
@@ -2531,9 +2520,7 @@ const TabInbound = (props) => {
       detailLines.forEach((line) => {
         const qtyOrderLine = Number(line.qty_order || 0);
         const qtyReceivedLine = Number(line.qty_received || 0);
-        const remainingLine = Number.isFinite(Number(line.qty_remaining))
-          ? Number(line.qty_remaining)
-          : Math.max(0, qtyOrderLine - qtyReceivedLine);
+        const lineStatus = resolvePoLineStatus(line);
         rows.push({
           'No': rows.length + 1,
           'PO Number': poNumber,
@@ -2546,8 +2533,8 @@ const TabInbound = (props) => {
           'Qty/Kanban': Number(line.qty_per_kanban ?? line.qtyPerKanban ?? line.pack_qty ?? 0),
           'Qty Order': qtyOrderLine,
           'Qty Received': qtyReceivedLine,
-          'Sisa': remainingLine,
-          'Status Item': resolvePoLineStatus(line).label,
+          'Sisa': lineStatus.displayRemaining,
+          'Status Item': lineStatus.label,
         });
       });
       rows.push({
@@ -2806,7 +2793,13 @@ const TabInbound = (props) => {
                         </div>
                         )}
                    </div>
-                   <form onSubmit={handleAddPlan} className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                   <form onSubmit={(event) => {
+                     if (poLocked && selectedLineSummary.count === 0) {
+                       event.preventDefault();
+                       return;
+                     }
+                     void handleAddPlan(event);
+                   }} className="grid grid-cols-1 md:grid-cols-3 gap-4">
                        <div className="flex flex-col gap-1" data-po-lookup>
                        <label className="text-xs font-semibold text-gray-500">No. PO</label>
                        <label className="inline-flex items-center gap-2 text-[11px] text-slate-500">
@@ -2991,7 +2984,7 @@ const TabInbound = (props) => {
                                      const itemCode = line.item_code || line.itemCode || '-';
                                      const itemName = line.item_name || line.itemName || '';
                                      const lineId = line.id ?? itemCode;
-                                     const isSelected = poSelectedLineIds.includes(lineId);
+                                     const isSelected = remaining > 0 && poSelectedLineIds.includes(lineId);
                                      return (
                                        <tr
                                          key={lineId}
@@ -3046,17 +3039,42 @@ const TabInbound = (props) => {
                        <div className="flex flex-col gap-1"><label className="text-xs font-semibold text-gray-500">Jam Kirim (Cycle)</label><select className="border p-2 rounded outline-none bg-white" value={newPlan.deliveryTime} onChange={e => setNewPlan({...newPlan, deliveryTime: e.target.value})}>{DELIVERY_CYCLES.map((c, i) => <option key={i} value={c.value}>{c.label}</option>)}</select></div>
                        {inputMode === 'bulk' && !isEditing && (<><div className="flex flex-col gap-1"><label className="text-xs font-semibold text-slate-700 flex items-center gap-1"><Package size={12}/> Kapasitas Kirim Harian</label><input required type="number" className="border border-slate-200 bg-white p-2 rounded outline-none" value={newPlan.dailyQty} onChange={e => setNewPlan({...newPlan, dailyQty: e.target.value})} /></div><div className="flex flex-col gap-1"><label className="text-xs font-semibold text-slate-700 flex items-center gap-1"><CalendarOff size={12}/> Siklus Kirim (Hari)</label><input required type="number" min="1" className="border border-slate-200 bg-white p-2 rounded outline-none" value={newPlan.cycleDays} onChange={e => setNewPlan({...newPlan, cycleDays: e.target.value})} /></div></>)}
                        <div className="md:col-span-3 flex justify-end gap-2 mt-4 pt-2 border-t border-slate-100">
-                         <button type="button" onClick={() => { handleCancelEdit(); setShowForm(false); }} className="px-4 py-2 text-slate-600 bg-slate-100 rounded">Batal</button>
+                         <button type="button" disabled={scheduleSaving} onClick={() => { handleCancelEdit(); setShowForm(false); }} className="px-4 py-2 text-slate-600 bg-slate-100 rounded disabled:opacity-60">Batal</button>
                          <button
                            type="submit"
                            className="bg-slate-900 text-white px-6 py-2 rounded shadow disabled:opacity-60 disabled:cursor-not-allowed"
-                           disabled={isQtyOver || showPoLineSummaryOnly && selectedLineSummary.count === 0}
+                           disabled={scheduleSaving || isQtyOver || (poLocked && selectedLineSummary.count === 0)}
                          >
-                           Simpan
+                           {scheduleSaving ? 'Menyimpan jadwal...' : 'Simpan'}
                          </button>
                        </div>
                    </form>
                </div>
+            )}
+
+            {scheduleSaveResult && (
+              <section
+                role={scheduleSaveResult.tone === 'error' ? 'alert' : 'status'}
+                className={`mb-4 rounded-xl border p-4 text-sm ${
+                  scheduleSaveResult.tone === 'error' ? 'border-rose-200 bg-rose-50 text-rose-900'
+                    : scheduleSaveResult.tone === 'warning' ? 'border-amber-200 bg-amber-50 text-amber-900'
+                      : 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                }`}
+              >
+                <p className="font-semibold">{scheduleSaveResult.title}</p>
+                {scheduleSaveResult.rows?.length > 0 && (
+                  <ul className="mt-2 max-h-40 list-disc space-y-1 overflow-auto pl-5">
+                    {scheduleSaveResult.rows.map((row) => (
+                      <li key={row.id}>
+                        #{row.id} · {row.itemCode || row.item} · {formatDateID(row.requestDate)} · Qty {formatQty(row.requestQty)}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {scheduleSaveResult.notes.map((note, index) => (
+                  <p key={index} className="mt-1 whitespace-pre-line">{note}</p>
+                ))}
+              </section>
             )}
 
             {/* Search & Filter */}
@@ -4604,12 +4622,18 @@ const TabInbound = (props) => {
                       type="date"
                       className="h-10 rounded-2xl border border-slate-200/80 bg-white/80 px-3 text-sm text-slate-700 shadow-sm transition focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200"
                       value={poFilterStart}
+                      aria-label="Tanggal awal filter PO"
+                      aria-invalid={poFilterRangeInvalid}
+                      aria-describedby={poFilterRangeInvalid ? 'po-filter-range-error' : undefined}
                       onChange={(e) => setPoFilterStart(e.target.value)}
                     />
                     <input
                       type="date"
                       className="h-10 rounded-2xl border border-slate-200/80 bg-white/80 px-3 text-sm text-slate-700 shadow-sm transition focus:border-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-200"
                       value={poFilterEnd}
+                      aria-label="Tanggal akhir filter PO"
+                      aria-invalid={poFilterRangeInvalid}
+                      aria-describedby={poFilterRangeInvalid ? 'po-filter-range-error' : undefined}
                       onChange={(e) => setPoFilterEnd(e.target.value)}
                     />
                     <div className="relative">
@@ -4625,13 +4649,19 @@ const TabInbound = (props) => {
                       type="button"
                       onClick={() => fetchPoList({ search: poSearch, page: poPage, perPage: poPerPage, start: poFilterStart, end: poFilterEnd, category: poCategoryTab })}
                       className="inline-flex h-10 items-center gap-2 rounded-2xl border border-slate-200 bg-white px-3 text-sm text-slate-600 shadow-sm transition hover:bg-slate-50"
-                      disabled={poLoading}
+                      disabled={poLoading || poFilterRangeInvalid}
                     >
                       <RefreshCw size={16} className={poLoading ? 'animate-spin' : ''} />
                       Refresh
                     </button>
                   </div>
                 </div>
+
+                {poFilterRangeInvalid && (
+                  <p id="po-filter-range-error" role="alert" className="mt-2 text-sm text-rose-600">
+                    Tanggal akhir harus sama dengan atau setelah tanggal awal. Daftar PO belum diperbarui.
+                  </p>
+                )}
 
                 <div className="mt-4 flex flex-wrap items-center gap-2">
                   {poCategoryTabs.map((tab) => {
@@ -4815,8 +4845,7 @@ const TabInbound = (props) => {
                                               {(() => {
                                                 const detailLines = (poLineMap[row.po_number] || []).filter((line) => {
                                                   if (!poDetailRemainingOnly) return true;
-                                                  const remaining = Number(line.qty_remaining ?? (Number(line.qty_order || 0) - Number(line.qty_received || 0)));
-                                                  return remaining > 0;
+                                                  return resolvePoLineDeliveryState(line).displayRemaining > 0;
                                                 });
                                                 if (detailLines.length === 0) {
                                                   return (
@@ -4828,7 +4857,6 @@ const TabInbound = (props) => {
                                                 return detailLines.map((line) => {
                                                   const qtyOrderLine = Number(line.qty_order || 0);
                                                   const qtyReceivedLine = Number(line.qty_received || 0);
-                                                  const remainingLine = qtyOrderLine - qtyReceivedLine;
                                                   const qtyPerKanbanLine = Number(line.qty_per_kanban ?? line.qtyPerKanban ?? line.pack_qty ?? 0);
                                                   const lineStatus = resolvePoLineStatus(line);
                                                   const itemCode = line.item_code || line.itemCode || '-';
@@ -4842,7 +4870,7 @@ const TabInbound = (props) => {
                                                       <td className="p-3 text-right text-slate-600">{formatQty(qtyPerKanbanLine)}</td>
                                                       <td className="p-3 text-right text-slate-600">{formatQty(qtyOrderLine)}</td>
                                                       <td className="p-3 text-right text-slate-600">{formatQty(qtyReceivedLine)}</td>
-                                                      <td className="p-3 text-right text-slate-600">{formatQty(remainingLine)}</td>
+                                                      <td className="p-3 text-right text-slate-600">{formatQty(lineStatus.displayRemaining)}</td>
                                                       <td className="p-3">
                                                         <span className={`inline-flex items-center gap-2 rounded-full border px-2 py-1 text-[10px] font-semibold ${lineStatus.className}`}>
                                                           <span className={`h-1.5 w-1.5 rounded-full ${lineStatus.dot}`} />
@@ -5111,7 +5139,7 @@ const TabInbound = (props) => {
                             const statusKey = String(row.status || '').toLowerCase();
                             const badgeClass = statusKey === 'accepted'
                               ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
-                              : statusKey === 'partial'
+                              : ['partial', 'unknown'].includes(statusKey)
                                 ? 'border-amber-200 bg-amber-50 text-amber-700'
                                 : 'border-rose-200 bg-rose-50 text-rose-700';
                             const recipients = Array.isArray(row.recipients) ? row.recipients : [];
@@ -5121,7 +5149,7 @@ const TabInbound = (props) => {
                                 <td className="p-3 text-slate-700">{formatQty(row.rows || 0, '0')}</td>
                                 <td className="p-3">
                                   <span className={`inline-flex rounded-full border px-2 py-0.5 text-[10px] font-semibold ${badgeClass}`}>
-                                    {String(row.status || 'unknown').toUpperCase()}
+                                    {statusKey === 'unknown' ? 'BELUM TERKONFIRMASI' : String(row.status || 'unknown').toUpperCase()}
                                   </span>
                                 </td>
                                 <td className="p-3">

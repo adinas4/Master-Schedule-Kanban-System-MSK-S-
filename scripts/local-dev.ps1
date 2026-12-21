@@ -53,6 +53,18 @@ function Get-HttpPostStatusCode {
   }
 }
 
+function Build-Frontend {
+  Push-Location $repoRoot
+  try {
+    & npm run build
+    if ($LASTEXITCODE -ne 0) {
+      throw "Frontend build failed with exit code $LASTEXITCODE."
+    }
+  } finally {
+    Pop-Location
+  }
+}
+
 function Ensure-PostgresAvailable {
   $listener = Get-NetTCPConnection -LocalPort 5432 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
   if ($listener) {
@@ -100,6 +112,15 @@ function Test-Pm2AppExists {
   # a non-zero status and Ensure-Pm2App can create it.
   & cmd.exe /d /c "pm2 describe `"$Name`" >NUL 2>&1"
   return ($LASTEXITCODE -eq 0)
+}
+
+function Reset-Pm2Daemon {
+  try {
+    & cmd.exe /d /c "pm2 kill >NUL 2>&1"
+  } catch {
+    Write-Host ("PM2 daemon reset warning: " + $_.Exception.Message)
+  }
+  Start-Sleep -Milliseconds 500
 }
 
 function Ensure-Pm2App {
@@ -152,9 +173,12 @@ switch ($Action) {
   "restart-backend" {
     Ensure-PostgresAvailable
     Ensure-Pm2App -Name $apiName -ScriptPath (Join-Path $repoRoot "server/index.js") -Cwd (Join-Path $repoRoot "server")
+    & pm2 save
     Show-Status
   }
   "restart-all" {
+    Reset-Pm2Daemon
+    Build-Frontend
     Ensure-PostgresAvailable
     Ensure-Pm2App -Name $apiName -ScriptPath (Join-Path $repoRoot "server/index.js") -Cwd (Join-Path $repoRoot "server")
     Ensure-Pm2App -Name $uiName -ScriptPath (Join-Path $repoRoot "pm2-runner.js") -Cwd $repoRoot
@@ -162,7 +186,9 @@ switch ($Action) {
     Show-Status
   }
   "restart-frontend" {
+    Build-Frontend
     Ensure-Pm2App -Name $uiName -ScriptPath (Join-Path $repoRoot "pm2-runner.js") -Cwd $repoRoot
+    & pm2 save
     Show-Status
   }
   "logs-backend" {

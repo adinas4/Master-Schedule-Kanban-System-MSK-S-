@@ -22,6 +22,7 @@ if ([System.Threading.Thread]::CurrentThread.ApartmentState -ne "STA") {
 $createdNew = $false
 $mutex = New-Object System.Threading.Mutex($true, "MonitoringSupplierTrayController", [ref]$createdNew)
 if (-not $createdNew) {
+  $mutex.Dispose()
   exit
 }
 
@@ -33,6 +34,11 @@ $ProjectRoot = Resolve-Path (Join-Path $ScriptDir "..")
 $LocalDevScript = Join-Path $ProjectRoot "scripts\local-dev.ps1"
 $OpenBrowserScript = Join-Path $ProjectRoot "scripts\open-dev-browser.ps1"
 $IconPath = Join-Path $ProjectRoot "launcher-icon.ico"
+$ActionOutputPath = Join-Path $ProjectRoot "logs\tray-action.stdout.log"
+$ActionErrorPath = Join-Path $ProjectRoot "logs\tray-action.stderr.log"
+$script:activeActionProcess = $null
+$script:activeAction = ""
+$script:activeActionLabel = ""
 
 function Show-Balloon {
   param(
@@ -54,19 +60,27 @@ function Invoke-LocalDev {
     [string]$Label
   )
   try {
-    Show-Balloon -NotifyIcon $NotifyIcon -Title "Monitoring Supplier" -Message "$Label sedang dijalankan..."
+    if ($script:activeActionProcess -and -not $script:activeActionProcess.HasExited) {
+      Show-Balloon -NotifyIcon $NotifyIcon -Title "Monitoring Supplier" -Message "$($script:activeActionLabel) masih berjalan."
+      return
+    }
+
     $argumentList = @(
       "-NoProfile",
       "-ExecutionPolicy", "Bypass",
       "-File", "`"$LocalDevScript`"",
       "-Action", $Action
     )
-    $process = Start-Process -FilePath "powershell.exe" -ArgumentList ($argumentList -join " ") -WindowStyle Hidden -Wait -PassThru
-    if ($process.ExitCode -eq 0) {
-      Show-Balloon -NotifyIcon $NotifyIcon -Title "Monitoring Supplier" -Message "$Label selesai." -Icon ([System.Windows.Forms.ToolTipIcon]::Info)
-    } else {
-      Show-Balloon -NotifyIcon $NotifyIcon -Title "Monitoring Supplier" -Message "$Label gagal. Exit code: $($process.ExitCode)" -Icon ([System.Windows.Forms.ToolTipIcon]::Error)
-    }
+    $script:activeAction = $Action
+    $script:activeActionLabel = $Label
+    $script:activeActionProcess = Start-Process -FilePath "powershell.exe" `
+      -ArgumentList ($argumentList -join " ") `
+      -WindowStyle Hidden `
+      -PassThru `
+      -RedirectStandardOutput $ActionOutputPath `
+      -RedirectStandardError $ActionErrorPath
+    $script:actionTimer.Start()
+    Show-Balloon -NotifyIcon $NotifyIcon -Title "Monitoring Supplier" -Message "$Label dimulai; tray tetap bisa digunakan."
   } catch {
     Show-Balloon -NotifyIcon $NotifyIcon -Title "Monitoring Supplier" -Message $_.Exception.Message -Icon ([System.Windows.Forms.ToolTipIcon]::Error)
   }
@@ -85,31 +99,9 @@ function Open-App {
   }
 }
 
-function Get-HttpStatusCode {
-  param([string]$Url)
-  try {
-    $response = Invoke-WebRequest -Uri $Url -UseBasicParsing -TimeoutSec 5
-    return [int]$response.StatusCode
-  } catch {
-    if ($_.Exception.Response) {
-      return [int]$_.Exception.Response.StatusCode
-    }
-    return -1
-  }
-}
-
 function Show-AppStatus {
   param([System.Windows.Forms.NotifyIcon]$NotifyIcon)
-  $uiStatus = Get-HttpStatusCode -Url "http://127.0.0.1:3000"
-  $apiStatus = Get-HttpStatusCode -Url "http://127.0.0.1:4000/api/auth/me"
-  $uiLabel = if ($uiStatus -eq 200) { "OK" } else { "ERROR $uiStatus" }
-  $apiLabel = if ($apiStatus -in @(200, 401, 403)) { "OK" } else { "ERROR $apiStatus" }
-  $icon = if ($uiLabel -eq "OK" -and $apiLabel -eq "OK") {
-    [System.Windows.Forms.ToolTipIcon]::Info
-  } else {
-    [System.Windows.Forms.ToolTipIcon]::Warning
-  }
-  Show-Balloon -NotifyIcon $NotifyIcon -Title "Monitoring Supplier Status" -Message "UI: $uiLabel`nAPI: $apiLabel" -Icon $icon
+  Invoke-LocalDev -NotifyIcon $NotifyIcon -Action "status" -Label "Cek status"
 }
 
 $notifyIcon = New-Object System.Windows.Forms.NotifyIcon
@@ -122,6 +114,41 @@ try {
 $notifyIcon.Visible = $true
 
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
+$script:actionTimer = New-Object System.Windows.Forms.Timer
+$script:actionTimer.Interval = 500
+$script:actionTimer.add_Tick({
+  $process = $script:activeActionProcess
+  if (-not $process -or -not $process.HasExited) {
+    return
+  }
+
+  $script:actionTimer.Stop()
+  $action = $script:activeAction
+  $label = $script:activeActionLabel
+  $exitCode = $process.ExitCode
+  $script:activeActionProcess = $null
+  $script:activeAction = ""
+  $script:activeActionLabel = ""
+  $process.Dispose()
+
+  if ($action -eq "status" -and $exitCode -eq 0) {
+    $output = Get-Content -LiteralPath $ActionOutputPath -Raw -ErrorAction SilentlyContinue
+    $statusLines = @($output -split "`r?`n" | Where-Object { $_ -match "^- (API /api/auth/me|UI /):" })
+    if ($statusLines.Count -gt 0) {
+      $uiOk = [bool]($statusLines | Where-Object { $_ -match "^- UI /: 200\b" })
+      $apiOk = [bool]($statusLines | Where-Object { $_ -match "^- API /api/auth/me: (200|401|403)\b" })
+      $icon = if ($uiOk -and $apiOk) { [System.Windows.Forms.ToolTipIcon]::Info } else { [System.Windows.Forms.ToolTipIcon]::Warning }
+      Show-Balloon -NotifyIcon $notifyIcon -Title "Monitoring Supplier Status" -Message ($statusLines -join "`n") -Icon $icon
+      return
+    }
+  }
+
+  if ($exitCode -eq 0) {
+    Show-Balloon -NotifyIcon $notifyIcon -Title "Monitoring Supplier" -Message "$label selesai." -Icon ([System.Windows.Forms.ToolTipIcon]::Info)
+  } else {
+    Show-Balloon -NotifyIcon $notifyIcon -Title "Monitoring Supplier" -Message "$label gagal (exit $exitCode). Periksa logs\tray-action.stderr.log." -Icon ([System.Windows.Forms.ToolTipIcon]::Error)
+  }
+})
 
 $openItem = New-Object System.Windows.Forms.ToolStripMenuItem("Buka Aplikasi")
 $openItem.add_Click({ Open-App -NotifyIcon $notifyIcon })
@@ -148,22 +175,53 @@ $restartBackendItem.add_Click({ Invoke-LocalDev -NotifyIcon $notifyIcon -Action 
 [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
 
 $exitItem = New-Object System.Windows.Forms.ToolStripMenuItem("Keluar Tray")
-$exitItem.add_Click({
-  $notifyIcon.Visible = $false
-  $notifyIcon.Dispose()
-  [System.Windows.Forms.Application]::Exit()
-})
 [void]$menu.Items.Add($exitItem)
 
 $notifyIcon.ContextMenuStrip = $menu
 $notifyIcon.add_DoubleClick({ Open-App -NotifyIcon $notifyIcon })
+
+$script:exitRequested = $false
+
+function Stop-TrayController {
+  if ($script:exitRequested) {
+    return
+  }
+
+  $script:exitRequested = $true
+  $notifyIcon.Visible = $false
+  $notifyIcon.ContextMenuStrip = $null
+  $menu.Close()
+
+  # Application.Exit() can leave a PowerShell-hosted WinForms message loop
+  # running. ExitThread() stops the loop owned by this STA thread directly;
+  # resource disposal is handled after Application.Run() returns.
+  [System.Windows.Forms.Application]::ExitThread()
+}
+
+$exitItem.add_Click({ Stop-TrayController })
 
 if ($StartServices) {
   Invoke-LocalDev -NotifyIcon $notifyIcon -Action "restart-all" -Label "Start service"
 }
 
 Show-Balloon -NotifyIcon $notifyIcon -Title "Monitoring Supplier" -Message "Tray controller aktif. Klik kanan untuk restart atau buka aplikasi."
-[System.Windows.Forms.Application]::Run()
+try {
+  [System.Windows.Forms.Application]::Run()
+} finally {
+  $script:actionTimer.Stop()
+  $script:actionTimer.Dispose()
+  if ($script:activeActionProcess) {
+    $script:activeActionProcess.Dispose()
+  }
+  $notifyIcon.Visible = $false
+  $notifyIcon.ContextMenuStrip = $null
+  $notifyIcon.Dispose()
+  $menu.Dispose()
 
-$mutex.ReleaseMutex()
-$mutex.Dispose()
+  try {
+    $mutex.ReleaseMutex()
+  } catch [System.ApplicationException] {
+    # The mutex is already released or no longer owned by this thread.
+  }
+  $mutex.Dispose()
+}

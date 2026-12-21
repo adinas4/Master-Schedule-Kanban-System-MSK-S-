@@ -15,6 +15,36 @@ import {
 } from 'lucide-react';
 import BomManager from '../components/BomManager';
 import SearchableSelectDropdown from '../components/SearchableSelectDropdown';
+import { formatMaterialSpecification, isMaterialSpecificationCategory, normalizeMaterialForm } from '../utils/materialSpecification';
+import { formatMasterLocationLabel, getStandardLocationType, isLegacyLocation, standardLocationTypes } from '../utils/masterLocation';
+
+const packingTypeLabels = {
+  box: 'Box',
+  carton: 'Dus',
+  bundle: 'Bundle',
+  dolly: 'Dolly',
+  transfer_dolly: 'Dolly Transfer',
+  pallet: 'Pallet',
+  rack: 'Rack',
+  other: 'Lainnya',
+};
+const isDollyPackingType = (type) => type === 'dolly' || type === 'transfer_dolly';
+const packingSizeFields = [
+  ['outerLengthMm', 'Panjang luar (mm)'],
+  ['outerWidthMm', 'Lebar luar (mm)'],
+  ['outerHeightMm', 'Tinggi luar (mm)'],
+  ['innerLengthMm', 'Panjang dalam (mm)'],
+  ['innerWidthMm', 'Lebar dalam (mm)'],
+  ['innerHeightMm', 'Tinggi dalam (mm)'],
+  ['tareKg', 'Berat kosong (kg)'],
+  ['maxLoadKg', 'Batas muatan (kg)'],
+];
+const formatPackingSize = (specifications, prefix) => {
+  const dimensions = ['Length', 'Width', 'Height'].map((axis) => specifications?.[`${prefix}${axis}Mm`]);
+  return dimensions.some((value) => value != null)
+    ? `${dimensions.map((value) => value ?? '–').join(' × ')} mm`
+    : '–';
+};
 
 const TabMasterRef = (props) => {
   const {
@@ -133,6 +163,7 @@ const TabMasterRef = (props) => {
     setEditingLocationId,
     setEditingModelCode,
     setEditingProcessCode,
+    editingPackingCode,
     setEditingPackingCode,
     setEditingPlantId,
     setEditingVendorId,
@@ -180,6 +211,10 @@ const TabMasterRef = (props) => {
   const [itemImageUploading, setItemImageUploading] = useState(false);
   const [itemImagePreview, setItemImagePreview] = useState(null);
   const [itemImageError, setItemImageError] = useState('');
+  const closeItemEditor = () => {
+    resetMasterForms();
+    setMasterFormVisible((prev) => ({ ...prev, item: false }));
+  };
   const areFiltersEqual = (a, b) => (
     (a?.duplicatesOnly ?? false) === (b?.duplicatesOnly ?? false)
     && String(a?.code ?? '') === String(b?.code ?? '')
@@ -187,6 +222,7 @@ const TabMasterRef = (props) => {
     && String(a?.name ?? '') === String(b?.name ?? '')
     && String(a?.category ?? '') === String(b?.category ?? '')
     && String(a?.unit ?? '') === String(b?.unit ?? '')
+    && String(a?.materialSpec ?? '') === String(b?.materialSpec ?? '')
     && String(a?.typePack ?? '') === String(b?.typePack ?? '')
     && String(a?.supplier ?? '') === String(b?.supplier ?? '')
     && String(a?.customer ?? '') === String(b?.customer ?? '')
@@ -201,25 +237,11 @@ const TabMasterRef = (props) => {
       ? 'inactive'
       : 'active';
   };
-  const locationTypeOptions = ['Production Line', 'Work Center', 'Warehouse'];
-  const getStandardLocationType = (value) => {
-    const raw = String(value || '').trim();
-    if (!raw) return '';
-    if (/production\s*line/i.test(raw)) return 'Production Line';
-    if (/work\s*center/i.test(raw)) return 'Work Center';
-    if (/warehouse/i.test(raw)) return 'Warehouse';
-    return '';
-  };
+  const locationTypeOptions = standardLocationTypes;
+  const [locationTypeFilter, setLocationTypeFilter] = useState('');
   const isProcessLocationType = (value) => {
     const normalized = getStandardLocationType(value);
     return normalized === 'Production Line' || normalized === 'Work Center';
-  };
-  const buildLocationLabel = (location) => {
-    if (!location) return '';
-    const locationId = String(location.id || '').trim();
-    const locationType = getStandardLocationType(location.line_description || location.lineDescription) || String(location.category || location.type || '').trim();
-    const fifoLane = String(location.fifo_lane || location.fifoLane || '').trim();
-    return [locationId, locationType, fifoLane].filter(Boolean).join(' - ');
   };
   const buildWarehouseLabel = (warehouse) => {
     if (!warehouse) return '';
@@ -372,40 +394,6 @@ const TabMasterRef = (props) => {
   const isCustomerSuppliedItemCategory = (value) => {
     const compact = String(value || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '');
     return ['ssp', 'issp', 'suppliedsupplypart', 'indirectssp', 'customersuppliedmaterial'].includes(compact);
-  };
-  const isMaterialSpecificationCategory = (value) => {
-    const raw = String(value || '').trim();
-    const matched = (masterCategories || []).find((category) => (
-      String(category.code || '').trim().toLowerCase() === raw.toLowerCase()
-      || String(category.name || '').trim().toLowerCase() === raw.toLowerCase()
-    ));
-    return [raw, matched?.code, matched?.name].some((candidate) => {
-      const compact = String(candidate || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '');
-      return ['rm', 'raw', 'rawmaterial', 'indirect', 'indirectmaterial', 'im', 'ssp', 'issp', 'suppliedsupplypart', 'indirectssp', 'customersuppliedmaterial'].includes(compact);
-    });
-  };
-  const normalizeMaterialForm = (value) => {
-    const normalized = String(value || '').trim().toLowerCase();
-    return ['plate', 'coil', 'pipe', 'wire'].includes(normalized) ? normalized : '';
-  };
-  const formatMaterialSpecification = (item) => {
-    if (!isMaterialSpecificationCategory(item?.type)) return '-';
-    const form = normalizeMaterialForm(item?.material_form || item?.materialForm);
-    const dimensions = [];
-    const width = item?.width_mm ?? item?.widthMm;
-    const thickness = item?.thickness_mm ?? item?.thicknessMm;
-    const length = item?.length_mm ?? item?.lengthMm;
-    const diameter = item?.diameter_mm ?? item?.diameterMm;
-    if (['plate', 'coil'].includes(form) && width != null && width !== '') dimensions.push(`W${width}`);
-    if (['plate', 'coil', 'pipe'].includes(form) && thickness != null && thickness !== '') dimensions.push(`t${thickness}`);
-    if (['pipe', 'wire'].includes(form) && length != null && length !== '') dimensions.push(`L${length}`);
-    if (['pipe', 'wire'].includes(form) && diameter != null && diameter !== '') dimensions.push(`Ø${diameter}`);
-    const parts = [
-      item?.material_form || item?.materialForm,
-      item?.grade,
-      dimensions.length ? `${dimensions.join(' × ')} mm` : '',
-    ].map((part) => String(part || '').trim()).filter(Boolean);
-    return parts.length ? parts.join(' · ') : '-';
   };
   const isCustomerAllowedItemCategory = (value) => (
     isProductionOutputItemCategory(value) || isCustomerSuppliedItemCategory(value)
@@ -565,13 +553,10 @@ const TabMasterRef = (props) => {
       .map((location) => {
         const locationId = String(location.id || '').trim();
         const lineDescription = getStandardLocationType(location.line_description || location.lineDescription);
-        const inferredType = lineDescription || String(location.category || location.type || '').trim();
-        const fifoLane = String(location.fifo_lane || location.fifoLane || '').trim();
-        const labelParts = [locationId, inferredType, fifoLane].filter(Boolean);
         return {
           value: locationId,
-          label: labelParts.join(' - '),
-          isProcessType: isProcessLocationType(lineDescription),
+          label: formatMasterLocationLabel(location),
+          isProcessType: !isLegacyLocation(location) && isProcessLocationType(lineDescription),
         };
       })
       .filter((option) => {
@@ -606,7 +591,7 @@ const TabMasterRef = (props) => {
     const plant = (masterPlants || []).find((row) => String(row.id || '').trim() === String(area?.plant_id || area?.plantId || '').trim()) || null;
     return {
       warehouse: buildWarehouseLabel(warehouse) || itemMasterForm?.locationName || warehouseId || '-',
-      line: buildLocationLabel(line) || getProcessWorkCenterLabel(lineId),
+      line: formatMasterLocationLabel(line) || getProcessWorkCenterLabel(lineId),
       area: area ? `${area.id} - ${area.name}` : '-',
       plant: plant ? `${plant.id} - ${plant.name}` : String(warehouse?.site || plant?.site || '').trim() || '-',
     };
@@ -627,15 +612,15 @@ const TabMasterRef = (props) => {
     relation: 'border-teal-200 bg-teal-50/60 focus:border-teal-400 focus:ring-2 focus:ring-teal-100',
   };
   const getItemFieldClass = (tone = 'identity', extra = '') => (
-    `h-8 w-full border rounded px-2.5 py-1.5 text-xs outline-none transition ${itemFieldToneClasses[tone] || itemFieldToneClasses.identity} ${extra}`.trim()
+    `h-10 w-full border rounded-lg px-3 py-2 text-sm outline-none transition ${itemFieldToneClasses[tone] || itemFieldToneClasses.identity} ${extra}`.trim()
   );
   const getItemCompactFieldClass = (tone = 'identity', extra = '') => (
     `h-7 w-full border rounded px-2 py-1 text-xs outline-none transition ${itemFieldToneClasses[tone] || itemFieldToneClasses.identity} ${extra}`.trim()
   );
   const getSearchableControlClass = (tone = 'reference') => (
-    `min-h-8 rounded border text-xs ${itemFieldToneClasses[tone] || itemFieldToneClasses.reference}`
+    `min-h-10 rounded-lg border text-sm ${itemFieldToneClasses[tone] || itemFieldToneClasses.reference}`
   );
-  const itemFormLabelClass = 'mb-1 block text-[9px] font-semibold uppercase tracking-wide text-slate-400';
+  const itemFormLabelClass = 'mb-1.5 block text-xs font-semibold text-slate-700';
   const renderItemFormGroup = (label, child, className = '') => (
     <div className={`min-w-0 ${className}`.trim()}>
       <label className={itemFormLabelClass}>{label}</label>
@@ -825,8 +810,11 @@ const TabMasterRef = (props) => {
       (row) => getWarehouseLabel(getAreaWarehouseId(row)),
     ]))
   ), [masterAreas, orgSearch, warehouseById]);
+  const standardLocations = useMemo(() => (masterLocations || []).filter((location) => !isLegacyLocation(location)), [masterLocations]);
   const filteredLocations = useMemo(() => (
-    (masterLocations || []).filter((location) => matchesSearch(location, orgSearch, [
+    standardLocations.filter((location) => (
+      !locationTypeFilter || getStandardLocationType(location.line_description || location.lineDescription) === locationTypeFilter
+    ) && matchesSearch(location, orgSearch, [
       (row) => row.id,
       (row) => row.line_description || row.lineDescription,
       (row) => row.area_id || row.areaId,
@@ -836,7 +824,7 @@ const TabMasterRef = (props) => {
       (row) => row.fifo_lane || row.fifoLane,
       (row) => row.machine_note || row.machineNote,
     ]))
-  ), [areaById, masterLocations, orgSearch, warehouseById]);
+  ), [areaById, standardLocations, locationTypeFilter, orgSearch, warehouseById]);
   const filteredDeliveries = useMemo(() => (
     (masterDeliveries || []).filter((delivery) => matchesSearch(delivery, orgSearch, [
       (row) => row.id,
@@ -1354,6 +1342,10 @@ const TabMasterRef = (props) => {
                   <div className="flex items-center justify-between mb-3">
                     <div className="text-sm font-semibold">Location</div>
                     <div className="flex flex-wrap items-center justify-end gap-2">
+                      <select aria-label="Filter tipe lokasi" className="rounded border bg-white px-3 py-1.5 text-xs" value={locationTypeFilter} onChange={(event) => setLocationTypeFilter(event.target.value)}>
+                        <option value="">Semua tipe lokasi</option>
+                        {locationTypeOptions.map((type) => <option key={type} value={type}>{type}</option>)}
+                      </select>
                       <input
                         className="w-56 rounded border px-3 py-1.5 text-xs"
                         placeholder="Cari location..."
@@ -1361,7 +1353,7 @@ const TabMasterRef = (props) => {
                         onChange={(e) => setOrgSearch(e.target.value)}
                       />
                       <div className="text-[11px] text-slate-500">
-                        {filteredLocations.length} / {masterLocations.length} location
+                        {filteredLocations.length} / {standardLocations.length} lokasi
                       </div>
                       <button
                         type="button"
@@ -1495,7 +1487,7 @@ const TabMasterRef = (props) => {
                         <th className="text-left p-2">Area</th>
                         <th className="text-left p-2">Warehouse</th>
                         <th className="text-left p-2">Proses</th>
-                        <th className="text-left p-2">Note / Deskripsi Mesin</th>
+                        <th className="text-left p-2">Catatan</th>
                         <th className="text-left p-2">Actions</th>
                       </tr>
                     </thead>
@@ -1503,12 +1495,11 @@ const TabMasterRef = (props) => {
                       {locationPage.rows.map((loc) => {
                         const resolvedAreaId = loc.area_id
                           || loc.areaId
-                          || masterAreas.find((area) => getAreaWarehouseId(area) === loc.warehouse_id)?.id
                           || '';
                         return (
                           <tr key={loc.id} className="border-t">
                             <td className="p-2">{loc.id}</td>
-                            <td className="p-2">{loc.line_description || loc.lineDescription || '-'}</td>
+                            <td className="p-2">{getStandardLocationType(loc.line_description || loc.lineDescription) || '-'}</td>
                             <td className="p-2">{getAreaLabel(resolvedAreaId)}</td>
                             <td className="p-2">{getWarehouseLabel(loc.warehouse_id)}</td>
                             <td className="p-2">{loc.fifo_lane || '-'}</td>
@@ -1685,6 +1676,8 @@ const TabMasterRef = (props) => {
                           id: '',
                           name: '',
                           type: 'Supplier',
+                          supplyCategory: '',
+                          sspCustomerId: '',
                           role: 'Delivery Note',
                           email: '',
                           leadTimeDays: '',
@@ -1715,6 +1708,33 @@ const TabMasterRef = (props) => {
                         <option value="Delivery Note">Delivery Note</option>
                         <option value="Schedule">Schedule</option>
                       </select>
+                      <label className="grid gap-1 font-medium text-slate-700">
+                        Kategori
+                        <select
+                          className="rounded border px-3 py-2"
+                          value={vendorForm.supplyCategory || ''}
+                          onChange={(event) => setVendorForm({ ...vendorForm, supplyCategory: event.target.value, sspCustomerId: '' })}
+                        >
+                          <option value="">Reguler</option>
+                          <option value="SSP">SSP</option>
+                        </select>
+                      </label>
+                      {vendorForm.supplyCategory === 'SSP' && (
+                        <label className="grid gap-1 font-medium text-slate-700">
+                          Customer SSP <span className="sr-only">(wajib)</span>
+                          <select
+                            className="rounded border px-3 py-2"
+                            value={vendorForm.sspCustomerId || ''}
+                            onChange={(event) => setVendorForm({ ...vendorForm, sspCustomerId: event.target.value })}
+                            required
+                          >
+                            <option value="">Pilih customer</option>
+                            {(masterCustomers || []).map((customer) => (
+                              <option key={customer.id} value={customer.id}>{customer.id} - {customer.name}</option>
+                            ))}
+                          </select>
+                        </label>
+                      )}
                       <div className="md:col-span-2">
                         <textarea
                           className="min-h-[70px] w-full resize-y rounded border px-3 py-2"
@@ -1819,7 +1839,14 @@ const TabMasterRef = (props) => {
                       <tr key={vendor.id} className="border-t">
                         <td className="p-2">{vendor.id}</td>
                         <td className="p-2">{vendor.name}</td>
-                        <td className="p-2">{vendor.type}</td>
+                        <td className="p-2">
+                          {vendor.type}
+                          {vendor.supply_category === 'SSP' && (
+                            <div className="text-xs font-medium text-slate-600">
+                              SSP · {(masterCustomers || []).find((customer) => customer.id === vendor.ssp_customer_id)?.name || vendor.ssp_customer_id}
+                            </div>
+                          )}
+                        </td>
                         <td className="p-2">{vendor.role || 'Delivery Note'}</td>
                         <td className="p-2">{vendor.email}</td>
                         <td className="p-2">{vendor.lead_time_days}</td>
@@ -1843,7 +1870,7 @@ const TabMasterRef = (props) => {
                           {allowVendorEdit ? (
                             <div className="flex gap-2">
                               <button
-                                onClick={() => { setVendorForm({ id: vendor.id, name: vendor.name, type: vendor.type, role: vendor.role || 'Delivery Note', email: vendor.email || '', leadTimeDays: String(vendor.lead_time_days ?? ''), dailyCapacityQty: String(vendor.daily_capacity_qty ?? ''), deliverySchedule: buildVendorScheduleRows(vendor) }); setEditingVendorId(vendor.id); setMasterFormVisible((prev) => ({ ...prev, vendor: true })); }}
+                                onClick={() => { setVendorForm({ id: vendor.id, name: vendor.name, type: vendor.type, supplyCategory: vendor.supply_category || '', sspCustomerId: vendor.ssp_customer_id || '', role: vendor.role || 'Delivery Note', email: vendor.email || '', leadTimeDays: String(vendor.lead_time_days ?? ''), dailyCapacityQty: String(vendor.daily_capacity_qty ?? ''), deliverySchedule: buildVendorScheduleRows(vendor) }); setEditingVendorId(vendor.id); setMasterFormVisible((prev) => ({ ...prev, vendor: true })); }}
                                 className="inline-flex items-center gap-1 text-indigo-600 hover:text-indigo-700"
                                 title="Edit"
                                 aria-label="Edit"
@@ -2189,7 +2216,7 @@ const TabMasterRef = (props) => {
                           required
                         >
                           <option value="">- Pilih Work Center / Production Line -</option>
-                          {processWorkCenterOptions.map((option) => (
+                          {processWorkCenterOptions.filter((option) => option.isProcessType || option.value === processCatalogForm.workCenter).map((option) => (
                             <option key={option.value} value={option.value}>
                               {option.label}
                             </option>
@@ -2489,25 +2516,49 @@ const TabMasterRef = (props) => {
                   </div>
                 </div>
                 {masterFormVisible.item && allowItemEdit && (
-                  <>
-                    <div className="mb-4 space-y-3 text-xs">
-                      <div className="grid grid-cols-1 gap-2 rounded-lg border border-slate-200 bg-slate-50/50 p-3 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-6">
-                        <div className="col-span-full text-[10px] font-semibold uppercase tracking-wide text-slate-500">Identitas & Status</div>
+                  <div
+                    className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/60 p-3 sm:p-5"
+                    onMouseDown={(event) => {
+                      if (event.target === event.currentTarget) closeItemEditor();
+                    }}
+                  >
+                    <section
+                      role="dialog"
+                      aria-modal="true"
+                      aria-labelledby="item-editor-title"
+                      className="flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl"
+                    >
+                      <header className="flex items-start justify-between gap-4 border-b border-slate-200 bg-slate-50 px-5 py-4">
+                        <div>
+                          <h2 id="item-editor-title" className="text-lg font-bold text-slate-900">
+                            {masterEditingItemCode ? 'Edit Item Master' : 'Tambah Item Master'}
+                          </h2>
+                          <p className="mt-1 text-sm text-slate-500">Lengkapi identitas, spesifikasi, pengemasan, dan sumber item.</p>
+                        </div>
+                        <button type="button" onClick={closeItemEditor} className="rounded-lg border border-slate-200 bg-white p-2 text-slate-500 hover:bg-slate-100" aria-label="Tutup form item">
+                          <XIcon size={18} />
+                        </button>
+                      </header>
+                      <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-5">
+                    <div className="mb-4 space-y-4 text-sm">
+                      <div className="grid grid-cols-1 gap-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4 sm:grid-cols-2 lg:grid-cols-12">
+                        <div className="col-span-full text-xs font-bold uppercase tracking-wide text-slate-500">Identitas & Status</div>
                         {renderItemFormGroup('UNIQ', (
                           <input className={getItemFieldClass('identity')} placeholder="UNIQ" value={itemMasterForm.code} onChange={(e) => setItemMasterForm({ ...itemMasterForm, code: e.target.value })} />
-                        ))}
+                        ), 'lg:col-span-2')}
                         {renderItemFormGroup('Part Name', (
                           <input className={getItemFieldClass('identity')} placeholder="Part Name" value={itemMasterForm.name} onChange={(e) => setItemMasterForm({ ...itemMasterForm, name: e.target.value })} />
-                        ), 'lg:col-span-2')}
+                        ), 'lg:col-span-6')}
                         {renderItemFormGroup('Part No', (
                           <input className={getItemFieldClass('identity')} placeholder="Part No" value={itemMasterForm.partNo} onChange={(e) => setItemMasterForm({ ...itemMasterForm, partNo: e.target.value })} />
-                        ))}
+                        ), 'lg:col-span-4')}
                         {renderItemFormGroup('Category', (
-                          <select
-                            className={getItemFieldClass('reference')}
-                            value={itemMasterForm.type}
-                            onChange={(e) => {
-                              const nextType = e.target.value;
+                          <SearchableSelectDropdown
+                            value={itemMasterForm.type || ''}
+                            options={masterCategories.length > 0
+                              ? masterCategories.map((category) => ({ value: String(category.code || ''), label: `${category.code} - ${category.name}` }))
+                              : masterCategoryOptions.map((category) => ({ value: String(category), label: String(category) }))}
+                            onChange={(nextType) => {
                               setItemMasterForm((prev) => ({
                                 ...prev,
                                 type: nextType,
@@ -2515,31 +2566,34 @@ const TabMasterRef = (props) => {
                                 suppliers: isSupplierAllowedItemCategory(nextType) ? prev.suppliers : [],
                               }));
                             }}
-                          >
-                            {masterCategories.length > 0 ? masterCategories.map((category) => (
-                              <option key={category.code} value={category.code}>{category.code} - {category.name}</option>
-                            )) : masterCategoryOptions.map((category) => (
-                              <option key={category} value={category}>{category}</option>
-                            ))}
-                          </select>
-                        ))}
+                            placeholder="Cari category"
+                            searchPlaceholder="Ketik kode / nama category"
+                            ariaLabel="Category"
+                            controlClassName={getSearchableControlClass('reference')}
+                          />
+                        ), 'lg:col-span-4')}
                         {renderItemFormGroup('Status', (
-                          <select
-                            className={getItemFieldClass('reference')}
+                          <SearchableSelectDropdown
                             value={normalizeItemActiveStatus(itemMasterForm.itemStatus ?? itemMasterForm.item_status)}
-                            onChange={(e) => {
-                              const nextStatus = normalizeItemActiveStatus(e.target.value);
+                            options={[
+                              { value: 'active', label: 'Active' },
+                              { value: 'inactive', label: 'Non Aktif' },
+                            ]}
+                            onChange={(value) => {
+                              const nextStatus = normalizeItemActiveStatus(value);
                               setItemMasterForm({
                                 ...itemMasterForm,
                                 itemStatus: nextStatus,
                                 inactiveRemarks: nextStatus === 'inactive' ? (itemMasterForm.inactiveRemarks || '') : '',
                               });
                             }}
-                          >
-                            <option value="active">Active</option>
-                            <option value="inactive">Non Aktif</option>
-                          </select>
-                        ))}
+                            placeholder="Cari status"
+                            searchPlaceholder="Ketik status"
+                            ariaLabel="Status item"
+                            allowClear={false}
+                            controlClassName={getSearchableControlClass('reference')}
+                          />
+                        ), 'lg:col-span-2')}
                         {normalizeItemActiveStatus(itemMasterForm.itemStatus ?? itemMasterForm.item_status) === 'inactive' && renderItemFormGroup('Remarks Non Aktif', (
                           <input
                             className={getItemFieldClass('reference')}
@@ -2547,21 +2601,20 @@ const TabMasterRef = (props) => {
                             value={itemMasterForm.inactiveRemarks || ''}
                             onChange={(e) => setItemMasterForm({ ...itemMasterForm, inactiveRemarks: e.target.value })}
                           />
-                        ), 'lg:col-span-2')}
+                        ), 'lg:col-span-4')}
                       </div>
 
-                      {isMaterialSpecificationCategory(itemMasterForm?.type) && (
-                        <div className="grid grid-cols-1 gap-2 rounded-lg border border-cyan-200 bg-cyan-50/40 p-3 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-6">
+                      {isMaterialSpecificationCategory(itemMasterForm?.type, masterCategories) && (
+                        <div className="grid grid-cols-1 gap-3 rounded-xl border border-cyan-200 bg-cyan-50/40 p-4 sm:grid-cols-2 lg:grid-cols-12">
                           <div className="col-span-full">
-                            <div className="text-[10px] font-semibold uppercase tracking-wide text-cyan-700">Spesifikasi Raw Material</div>
-                            <div className="mt-0.5 text-[10px] text-slate-500">Pilih Form terlebih dahulu. Field ukuran akan tampil sesuai bentuk material.</div>
+                            <div className="text-xs font-bold uppercase tracking-wide text-cyan-700">Spesifikasi Raw Material</div>
+                            <div className="mt-1 text-xs text-slate-500">Pilih form material untuk menampilkan ukuran yang sesuai.</div>
                           </div>
                           {renderItemFormGroup('Form', (
-                            <select
-                              className={getItemFieldClass('reference')}
+                            <SearchableSelectDropdown
                               value={itemMasterForm.materialForm || ''}
-                              onChange={(e) => {
-                                const nextForm = e.target.value;
+                              options={['Plate', 'Coil', 'Pipe', 'Wire'].map((value) => ({ value, label: value }))}
+                              onChange={(nextForm) => {
                                 const normalizedForm = normalizeMaterialForm(nextForm);
                                 setItemMasterForm((prev) => ({
                                   ...prev,
@@ -2572,14 +2625,12 @@ const TabMasterRef = (props) => {
                                   diameterMm: ['pipe', 'wire'].includes(normalizedForm) ? prev.diameterMm : '',
                                 }));
                               }}
-                            >
-                              <option value="">Pilih Form</option>
-                              <option value="Plate">Plate</option>
-                              <option value="Coil">Coil</option>
-                              <option value="Pipe">Pipe</option>
-                              <option value="Wire">Wire</option>
-                            </select>
-                          ))}
+                              placeholder="Pilih form"
+                              searchPlaceholder="Ketik form material"
+                              ariaLabel="Form material"
+                              controlClassName={getSearchableControlClass('reference')}
+                            />
+                          ), 'lg:col-span-2')}
                           {normalizeMaterialForm(itemMasterForm.materialForm) && renderItemFormGroup('Grade', (
                             <input
                               className={getItemFieldClass('identity')}
@@ -2587,35 +2638,35 @@ const TabMasterRef = (props) => {
                               value={itemMasterForm.grade || ''}
                               onChange={(e) => setItemMasterForm({ ...itemMasterForm, grade: e.target.value })}
                             />
-                          ))}
+                          ), 'lg:col-span-4')}
                           {['plate', 'coil'].includes(normalizeMaterialForm(itemMasterForm.materialForm)) && renderItemFormGroup('Width (mm)', (
                             <input inputMode="decimal" className={getItemFieldClass('identity')} placeholder="Width" value={itemMasterForm.widthMm || ''} onChange={(e) => setItemMasterForm({ ...itemMasterForm, widthMm: e.target.value })} />
-                          ))}
+                          ), 'lg:col-span-2')}
                           {['plate', 'coil', 'pipe'].includes(normalizeMaterialForm(itemMasterForm.materialForm)) && renderItemFormGroup('Thickness (mm)', (
                             <input inputMode="decimal" className={getItemFieldClass('identity')} placeholder="Thickness" value={itemMasterForm.thicknessMm || ''} onChange={(e) => setItemMasterForm({ ...itemMasterForm, thicknessMm: e.target.value })} />
-                          ))}
+                          ), 'lg:col-span-2')}
                           {['pipe', 'wire'].includes(normalizeMaterialForm(itemMasterForm.materialForm)) && renderItemFormGroup('Length (mm)', (
                             <input inputMode="decimal" className={getItemFieldClass('identity')} placeholder="Length" value={itemMasterForm.lengthMm || ''} onChange={(e) => setItemMasterForm({ ...itemMasterForm, lengthMm: e.target.value })} />
-                          ))}
+                          ), 'lg:col-span-2')}
                           {['pipe', 'wire'].includes(normalizeMaterialForm(itemMasterForm.materialForm)) && renderItemFormGroup('Diameter (mm)', (
                             <input inputMode="decimal" className={getItemFieldClass('identity')} placeholder="Diameter" value={itemMasterForm.diameterMm || ''} onChange={(e) => setItemMasterForm({ ...itemMasterForm, diameterMm: e.target.value })} />
-                          ))}
+                          ), 'lg:col-span-2')}
                         </div>
                       )}
 
-                      <div className="grid grid-cols-1 gap-2 rounded-lg border border-slate-200 bg-white p-3 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-6">
-                        <div className="col-span-full text-[10px] font-semibold uppercase tracking-wide text-slate-500">Packing, Quantity & Location</div>
+                      <div className="grid grid-cols-1 gap-3 rounded-xl border border-slate-200 bg-white p-4 sm:grid-cols-2 lg:grid-cols-12">
+                        <div className="col-span-full text-xs font-bold uppercase tracking-wide text-slate-500">Packing, Quantity & Location</div>
                         {renderItemFormGroup('Unit', (
-                          <select className={getItemFieldClass('reference')} value={itemMasterForm.unit || ''} onChange={(e) => setItemMasterForm({ ...itemMasterForm, unit: e.target.value })}>
-                            <option value="">Pilih Unit</option>
-                            {String(itemMasterForm.unit || '').trim() && !standardUnitOptions.includes(String(itemMasterForm.unit || '').trim()) && (
-                              <option value={String(itemMasterForm.unit || '').trim()}>{String(itemMasterForm.unit || '').trim()}</option>
-                            )}
-                            {standardUnitOptions.map((unit) => (
-                              <option key={unit} value={unit}>{unit}</option>
-                            ))}
-                          </select>
-                        ))}
+                          <SearchableSelectDropdown
+                            value={itemMasterForm.unit || ''}
+                            options={Array.from(new Set([String(itemMasterForm.unit || '').trim(), ...standardUnitOptions].filter(Boolean))).map((unit) => ({ value: unit, label: unit }))}
+                            onChange={(unit) => setItemMasterForm((prev) => ({ ...prev, unit }))}
+                            placeholder="Pilih unit"
+                            searchPlaceholder="Ketik unit"
+                            ariaLabel="Unit"
+                            controlClassName={getSearchableControlClass('reference')}
+                          />
+                        ), 'lg:col-span-2')}
                         {renderItemFormGroup('Type Pack', (
                           <SearchableSelectDropdown
                             value={itemMasterForm.typePack || ''}
@@ -2628,7 +2679,7 @@ const TabMasterRef = (props) => {
                             getOptionLabel={(option) => option?.label || option?.value || ''}
                             controlClassName={getSearchableControlClass('packing')}
                           />
-                        ))}
+                        ), 'lg:col-span-4')}
                         {renderItemFormGroup('SNP / Pack Qty', (
                           <input
                             type="number"
@@ -2637,7 +2688,7 @@ const TabMasterRef = (props) => {
                             value={itemMasterForm.packQty || ''}
                             onChange={(e) => setItemMasterForm({ ...itemMasterForm, packQty: e.target.value })}
                           />
-                        ))}
+                        ), 'lg:col-span-2')}
                         {renderItemFormGroup('Order Lot Size', (
                           <input
                             type="number"
@@ -2646,7 +2697,7 @@ const TabMasterRef = (props) => {
                             value={itemMasterForm.orderLotSize || ''}
                             onChange={(e) => setItemMasterForm({ ...itemMasterForm, orderLotSize: e.target.value })}
                           />
-                        ))}
+                        ), 'lg:col-span-2')}
                         {renderItemFormGroup('Max Delivery / Rit', (
                           <input
                             type="number"
@@ -2655,7 +2706,7 @@ const TabMasterRef = (props) => {
                             value={itemMasterForm.maxDeliveryPerRit || ''}
                             onChange={(e) => setItemMasterForm({ ...itemMasterForm, maxDeliveryPerRit: e.target.value })}
                           />
-                        ))}
+                        ), 'lg:col-span-2')}
                         {renderItemFormGroup('Berat Part (Kg)', (
                           <input
                             type="number"
@@ -2664,7 +2715,7 @@ const TabMasterRef = (props) => {
                             value={itemMasterForm.weight || ''}
                             onChange={(e) => setItemMasterForm({ ...itemMasterForm, weight: e.target.value })}
                           />
-                        ))}
+                        ), 'lg:col-span-2')}
                         {renderItemFormGroup('Master Ord Warehouse', (
                           <SearchableSelectDropdown
                             value={itemMasterForm.locationId || ''}
@@ -2677,20 +2728,23 @@ const TabMasterRef = (props) => {
                             getOptionLabel={(option) => option?.label || option?.value || ''}
                             controlClassName={getSearchableControlClass('reference')}
                           />
-                        ), 'lg:col-span-2')}
+                        ), 'lg:col-span-4')}
                         {renderItemFormGroup('Line / Work Center', (
-                          <SearchableSelectDropdown
-                            value={itemMasterForm.lineProduction || ''}
-                            options={processWorkCenterOptions}
-                            onChange={handleItemLineProductionChange}
-                            placeholder="Pilih Line Produksi / Work Center"
-                            searchPlaceholder="Ketik line / work center / proses"
-                            emptyText="Master location line/work center belum tersedia."
-                            getOptionValue={(option) => String(option?.value || '').trim()}
-                            getOptionLabel={(option) => option?.label || option?.value || ''}
-                            controlClassName={getSearchableControlClass('process')}
-                          />
-                        ), 'lg:col-span-2')}
+                          <div>
+                            <SearchableSelectDropdown
+                              value={itemMasterForm.lineProduction || ''}
+                              options={processWorkCenterOptions.filter((option) => option.isProcessType || option.value === itemMasterForm.lineProduction)}
+                              onChange={handleItemLineProductionChange}
+                              placeholder="Pilih Line / Work Center"
+                              searchPlaceholder="Ketik nama line / work center"
+                              emptyText="Master location line/work center belum tersedia."
+                              getOptionValue={(option) => String(option?.value || '').trim()}
+                              getOptionLabel={(option) => option?.label || option?.value || ''}
+                              controlClassName={getSearchableControlClass('process')}
+                            />
+                            <div className="mt-1 text-[11px] text-slate-500">Contoh: Welding Line 1</div>
+                          </div>
+                        ), 'lg:col-span-6')}
                         <div className="col-span-full rounded border border-violet-200 bg-violet-50/40 p-2.5">
                         <div className="flex items-center justify-between gap-3">
                           <div>
@@ -2705,32 +2759,38 @@ const TabMasterRef = (props) => {
                             <span>Tambah Proses</span>
                           </button>
                         </div>
+                          <div className="mt-2 hidden grid-cols-12 gap-2 px-1 text-[11px] font-semibold text-slate-600 md:grid">
+                            <div className="col-span-7">Process</div>
+                            <div className="col-span-4">Cycle Time (s)</div>
+                          </div>
                           <div className="space-y-1.5">
                           {itemProcessRoutingRows.map((row, index) => (
-                              <div key={`item-routing-${index}`} className="grid grid-cols-1 items-center gap-2 md:grid-cols-12">
+                              <div key={`item-routing-${index}`} className="grid grid-cols-1 items-end gap-2 md:grid-cols-12">
                                 <div className="md:col-span-7">
-                                <SearchableSelectDropdown
-                                  value={row.processCode || ''}
-                                  options={itemProcessOptions}
-                                  onChange={(value) => handleItemProcessRoutingChange(index, value)}
-                                  placeholder="Pilih Process"
-                                  searchPlaceholder="Ketik kode / nama process"
-                                  emptyText="Master process belum tersedia."
-                                  getOptionValue={(option) => String(option?.value || '').trim()}
-                                  getOptionLabel={(option) => option?.label || option?.value || ''}
-                                  controlClassName={getSearchableControlClass('process')}
-                                />
-                              </div>
+                                  <label className="mb-1 block text-[11px] font-semibold text-slate-600 md:hidden">Process</label>
+                                  <SearchableSelectDropdown
+                                    value={row.processCode || ''}
+                                    options={itemProcessOptions}
+                                    onChange={(value) => handleItemProcessRoutingChange(index, value)}
+                                    placeholder="Pilih Process"
+                                    searchPlaceholder="Ketik kode / nama process"
+                                    emptyText="Master process belum tersedia."
+                                    getOptionValue={(option) => String(option?.value || '').trim()}
+                                    getOptionLabel={(option) => option?.label || option?.value || ''}
+                                    controlClassName={getSearchableControlClass('process')}
+                                  />
+                                </div>
                                 <div className="md:col-span-4">
-                                <input
-                                  type="number"
-                                  step="0.01"
-                                  className={getItemFieldClass('process', 'w-full')}
-                                  placeholder="Cycle Time (s)"
-                                  value={row.cycleTimeSeconds || ''}
-                                  onChange={(e) => updateItemProcessRoutingRow(index, { cycleTimeSeconds: e.target.value })}
-                                />
-                              </div>
+                                  <label className="mb-1 block text-[11px] font-semibold text-slate-600 md:hidden">Cycle Time (s)</label>
+                                  <input
+                                    type="number"
+                                    step="0.01"
+                                    className={getItemFieldClass('process', 'w-full')}
+                                    placeholder="Contoh: 120"
+                                    value={row.cycleTimeSeconds || ''}
+                                    onChange={(e) => updateItemProcessRoutingRow(index, { cycleTimeSeconds: e.target.value })}
+                                  />
+                                </div>
                                 <div className="md:col-span-1 flex md:justify-end">
                                 <button
                                   type="button"
@@ -2753,7 +2813,7 @@ const TabMasterRef = (props) => {
                             value={itemMasterForm.leadTimeDays || ''}
                             onChange={(e) => setItemMasterForm({ ...itemMasterForm, leadTimeDays: e.target.value })}
                           />
-                        ))}
+                        ), 'lg:col-span-2')}
                         {renderItemFormGroup('Shelf Life (hari)', (
                           <input
                             type="number"
@@ -2762,8 +2822,8 @@ const TabMasterRef = (props) => {
                             value={itemMasterForm.shelfLifeDays || ''}
                             onChange={(e) => setItemMasterForm({ ...itemMasterForm, shelfLifeDays: e.target.value })}
                           />
-                        ))}
-                        <label className="mt-4 flex h-8 items-center gap-2 rounded border border-emerald-200 bg-emerald-50/70 px-3 text-[11px] font-semibold text-emerald-700">
+                        ), 'lg:col-span-2')}
+                        <label className="mt-4 flex h-10 items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 text-xs font-semibold text-emerald-700 lg:col-span-3">
                           <input
                             type="checkbox"
                             checked={!!itemMasterForm.isSeasonal}
@@ -2771,7 +2831,7 @@ const TabMasterRef = (props) => {
                           />
                           Seasonal Override
                         </label>
-                        <div className="lg:col-span-2">
+                        <div className="lg:col-span-6">
                           <label className="text-[10px] font-bold text-gray-400 uppercase block mb-1">Model / Spesifikasi</label>
                           <div className="flex flex-wrap gap-1 min-h-[32px]">
                             {itemMasterForm.modelCodes?.length ? (
@@ -2793,18 +2853,19 @@ const TabMasterRef = (props) => {
                             )}
                           </div>
                           <div className="flex gap-2 mt-2">
-                            <select
-                              className={getItemFieldClass('reference', 'flex-1 text-xs')}
+                            <SearchableSelectDropdown
                               value={itemModelEntry}
-                              onChange={(e) => setItemModelEntry(e.target.value)}
-                            >
-                              <option value="">Pilih kode model</option>
-                              {masterModels.map((model) => (
-                                <option key={`item-model-opt-${model.code}`} value={model.code}>
-                                  {model.code}{model.name ? ` - ${model.name}` : ''}
-                                </option>
-                              ))}
-                            </select>
+                              options={masterModels.map((model) => ({
+                                value: String(model.code || ''),
+                                label: `${model.code || ''}${model.name ? ` - ${model.name}` : ''}`,
+                              }))}
+                              onChange={setItemModelEntry}
+                              placeholder="Cari kode / nama model"
+                              searchPlaceholder="Ketik kode / nama model"
+                              emptyText="Model belum tersedia."
+                              ariaLabel="Model"
+                              controlClassName={`${getSearchableControlClass('reference')} flex-1`}
+                            />
                             <button
                               type="button"
                               onClick={() => addModelCodeToItemForm(itemModelEntry)}
@@ -2977,25 +3038,28 @@ const TabMasterRef = (props) => {
                           )}
                           {(itemMasterForm.suppliers || []).map((row, idx) => (
                             <div key={`${row.vendorId}-${idx}`} className="grid grid-cols-[1fr_80px_24px] gap-2 items-center">
-                              <select
-                                className={`${getItemCompactFieldClass('relation')} disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-400`}
+                              <SearchableSelectDropdown
                                 value={row.vendorId}
+                                options={masterVendors.map((vendor) => ({
+                                  value: String(vendor.id || ''),
+                                  label: `${vendor.id || ''}${vendor.name ? ` - ${vendor.name}` : ''}`,
+                                }))}
                                 disabled={!isItemSupplierEnabled}
-                                onChange={(e) => {
+                                onChange={(vendorId) => {
                                   const next = [...(itemMasterForm.suppliers || [])];
-                                  next[idx] = { ...row, vendorId: e.target.value };
+                                  next[idx] = { ...row, vendorId };
                                   setItemMasterForm({ ...itemMasterForm, suppliers: next });
                                 }}
-                              >
-                                <option value="">Pilih Supplier</option>
-                                {masterVendors.map((vendor) => (
-                                  <option key={vendor.id} value={vendor.id}>{vendor.id}{vendor.name ? ` - ${vendor.name}` : ''}</option>
-                                ))}
-                              </select>
+                                placeholder="Cari supplier"
+                                searchPlaceholder="Ketik kode / nama supplier"
+                                ariaLabel={`Supplier ${idx + 1}`}
+                                controlClassName={getSearchableControlClass('relation')}
+                              />
                               <input
                                 type="number"
                                 className={`${getItemCompactFieldClass('relation', 'text-right')} disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-400`}
-                                placeholder="%"
+                                placeholder="Alokasi %"
+                                aria-label={`Alokasi supplier ${idx + 1} (%)`}
                                 value={row.sharePercent}
                                 disabled={!isItemSupplierEnabled}
                                 onChange={(e) => {
@@ -3043,25 +3107,28 @@ const TabMasterRef = (props) => {
                           )}
                           {(itemMasterForm.customers || []).map((row, idx) => (
                             <div key={`${row.customerId}-${idx}`} className="grid grid-cols-[1fr_80px_24px] gap-2 items-center">
-                              <select
-                                className={`${getItemCompactFieldClass('relation')} disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-400`}
+                              <SearchableSelectDropdown
                                 value={row.customerId}
+                                options={masterCustomers.map((customer) => ({
+                                  value: String(customer.id || ''),
+                                  label: `${customer.id || ''}${customer.name ? ` - ${customer.name}` : ''}`,
+                                }))}
                                 disabled={!isItemCustomerEnabled}
-                                onChange={(e) => {
+                                onChange={(customerId) => {
                                   const next = [...(itemMasterForm.customers || [])];
-                                  next[idx] = { ...row, customerId: e.target.value };
+                                  next[idx] = { ...row, customerId };
                                   setItemMasterForm({ ...itemMasterForm, customers: next });
                                 }}
-                              >
-                                <option value="">Pilih Customer</option>
-                                {masterCustomers.map((customer) => (
-                                  <option key={customer.id} value={customer.id}>{customer.id}{customer.name ? ` - ${customer.name}` : ''}</option>
-                                ))}
-                              </select>
+                                placeholder="Cari customer"
+                                searchPlaceholder="Ketik kode / nama customer"
+                                ariaLabel={`Customer ${idx + 1}`}
+                                controlClassName={getSearchableControlClass('relation')}
+                              />
                               <input
                                 type="number"
                                 className={`${getItemCompactFieldClass('relation', 'text-right')} disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-400`}
-                                placeholder="%"
+                                placeholder="Alokasi %"
+                                aria-label={`Alokasi customer ${idx + 1} (%)`}
                                 value={row.sharePercent}
                                 disabled={!isItemCustomerEnabled}
                                 onChange={(e) => {
@@ -3088,18 +3155,21 @@ const TabMasterRef = (props) => {
                         </div>
                       </div>
                     </div>
-                    <div className="flex gap-2 mb-4 text-xs">
-                      <button onClick={handleSaveItemMaster} className="px-3 py-1.5 rounded bg-slate-900 text-white inline-flex items-center gap-1">
+                    <div className="sticky bottom-0 -mx-4 -mb-4 mt-5 flex justify-end gap-2 border-t border-slate-200 bg-white/95 px-4 py-3 backdrop-blur sm:-mx-5 sm:-mb-5 sm:px-5">
+                      <button type="button" onClick={closeItemEditor} className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50">
+                        <XIcon size={15} />
+                        <span>Batal</span>
+                      </button>
+                      <button type="button" onClick={handleSaveItemMaster} className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800">
                         <Save size={14} />
                         <span>Simpan</span>
                       </button>
-                      <button onClick={() => { resetMasterForms(); setMasterFormVisible((prev) => ({ ...prev, item: false })); }} className="px-3 py-1.5 rounded border inline-flex items-center gap-1">
-                        <XIcon size={14} />
-                        <span>Batal</span>
-                      </button>
                     </div>
-                  </>
+                      </div>
+                    </section>
+                  </div>
                 )}
+                <div className="overflow-x-auto">
                 <table className="min-w-full text-xs">
                   <thead className="bg-slate-100 text-slate-600">
                     <tr>
@@ -3117,19 +3187,19 @@ const TabMasterRef = (props) => {
                           }}
                         />
                       </th>
-                      <th className="text-left p-2">UNIQ</th>
-                      <th className="text-left p-2">Part No</th>
-                      <th className="text-left p-2">Part Name</th>
+                      <th className="min-w-[112px] text-left p-2">UNIQ</th>
+                      <th className="min-w-[104px] text-left p-2">Part No</th>
+                      <th className="min-w-[132px] text-left p-2">Part Name</th>
                       <th className="text-left p-2">Category</th>
                       <th className="text-left p-2">Status</th>
-                      <th className="text-left p-2">Unit</th>
-                      <th className="text-left p-2">Material Spec</th>
+                      <th className="min-w-[80px] text-left p-2">Unit</th>
+                      <th className="min-w-[220px] text-left p-2">Material Spec</th>
                       <th className="text-left p-2">Type Pack</th>
                       <th className="text-left p-2">Location</th>
                       <th className="text-left p-2">SNP</th>
                       <th className="text-left p-2">Supplier</th>
                       <th className="text-left p-2">Customers</th>
-                      <th className="text-left p-2">Model</th>
+                      <th className="min-w-[96px] text-left p-2">Model</th>
                       <th className="text-left p-2">Moving Status</th>
                       <th className="text-left p-2">Shelf Life (hari)</th>
                       <th className="text-left p-2">Actions</th>
@@ -3147,15 +3217,16 @@ const TabMasterRef = (props) => {
                       </th>
                     </tr>
                     <tr className="bg-white text-[10px] text-slate-500">
+                      <th className="p-1" />
                       <th className="p-1">
                         <input
                           className="border rounded px-2 py-1 w-full"
+                          aria-label="Filter UNIQ"
                           placeholder="Filter UNIQ"
                           value={localItemFilters.code}
                           onChange={(e) => setLocalItemFilters({ ...localItemFilters, code: e.target.value })}
                         />
                       </th>
-                      <th className="p-1" />
                       <th className="p-1">
                         <input
                           className="border rounded px-2 py-1 w-full"
@@ -3205,7 +3276,15 @@ const TabMasterRef = (props) => {
                           onChange={(e) => setLocalItemFilters({ ...localItemFilters, unit: e.target.value })}
                         />
                       </th>
-                      <th className="p-1" />
+                      <th className="p-1">
+                        <input
+                          className="border rounded px-2 py-1 w-full"
+                          aria-label="Filter Material Spec"
+                          placeholder="Filter Material Spec"
+                          value={localItemFilters.materialSpec ?? ''}
+                          onChange={(e) => setLocalItemFilters({ ...localItemFilters, materialSpec: e.target.value })}
+                        />
+                      </th>
                       <th className="p-1">
                         <select
                           className="border rounded px-2 py-1 w-full"
@@ -3342,7 +3421,7 @@ const TabMasterRef = (props) => {
                           </td>
                           <td className="p-2 align-middle whitespace-nowrap">{item.unit || '-'}</td>
                           <td className="p-2 align-middle min-w-[220px] max-w-[320px]">
-                            <span className="block whitespace-normal leading-snug">{formatMaterialSpecification(item)}</span>
+                            <span className="block whitespace-normal leading-snug">{formatMaterialSpecification(item, masterCategories) || '-'}</span>
                           </td>
                           <td className="p-2 align-middle whitespace-nowrap">{getItemPackingCode(item.type_pack)}</td>
                           <td className="p-2 align-middle whitespace-nowrap">{item.location_id || '-'}</td>
@@ -3477,6 +3556,7 @@ const TabMasterRef = (props) => {
                     })}
                   </tbody>
                 </table>
+                </div>
                 <div className="mt-3">
                   {renderPaginationControls('masterItems', masterItemsPaginationMeta)}
                 </div>
@@ -3513,27 +3593,72 @@ const TabMasterRef = (props) => {
                 </div>
                 {masterFormVisible.packing && allowMasterEdit && (
                   <>
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-xs mb-3 items-stretch">
-                      <input className="border rounded px-3 py-2" placeholder="Code" value={packingForm.code} onChange={(e) => setPackingForm({ ...packingForm, code: e.target.value })} />
-                      <input className="border rounded px-3 py-2" placeholder="Name" value={packingForm.name} onChange={(e) => setPackingForm({ ...packingForm, name: e.target.value })} />
-                    </div>
+                    <form onSubmit={async (event) => { event.preventDefault(); await handleSavePacking(); }}>
+                      <div className="mb-3 grid grid-cols-1 gap-2 text-xs sm:grid-cols-2 lg:grid-cols-3">
+                        <label className="grid gap-1">Kode
+                          <input className="rounded border px-3 py-2" required readOnly={Boolean(editingPackingCode)} value={packingForm.code} onChange={(e) => setPackingForm({ ...packingForm, code: e.target.value })} />
+                        </label>
+                        <label className="grid gap-1">Nama
+                          <input className="rounded border px-3 py-2" required value={packingForm.name} onChange={(e) => setPackingForm({ ...packingForm, name: e.target.value })} />
+                        </label>
+                        <label className="grid gap-1">Jenis wadah
+                          <select className="rounded border px-3 py-2" value={packingForm.specifications?.type ?? ''} onChange={(e) => {
+                            const type = e.target.value;
+                            setPackingForm((previous) => ({
+                              ...previous,
+                              specifications: {
+                                ...previous.specifications,
+                                type,
+                                boxesPerDolly: isDollyPackingType(type) ? previous.specifications?.boxesPerDolly : '',
+                              },
+                            }));
+                          }}>
+                            <option value="">Pilih jenis</option>
+                            {Object.entries(packingTypeLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                          </select>
+                        </label>
+                        {[...packingSizeFields, ...(isDollyPackingType(packingForm.specifications?.type) ? [['boxesPerDolly', 'Kapasitas box/dus per dolly']] : [])].map(([field, label]) => (
+                          <label key={field} className="grid gap-1">{label}
+                            <input
+                              className="rounded border px-3 py-2"
+                              type="number"
+                              min={field === 'boxesPerDolly' ? 1 : 0}
+                              step={field === 'boxesPerDolly' ? 1 : 'any'}
+                              value={packingForm.specifications?.[field] ?? ''}
+                              onChange={(e) => {
+                                const value = e.target.value;
+                                setPackingForm((previous) => ({ ...previous, specifications: { ...previous.specifications, [field]: value } }));
+                              }}
+                            />
+                          </label>
+                        ))}
+                      </div>
+                      <p className="mb-3 text-xs text-slate-600">Isi barang per box, dus, bundle, atau dolly yang memuat part langsung mengikuti Type Pack dan SNP / Pack Qty di Master Item.</p>
                     <div className="flex gap-2 mb-4 text-xs">
-                      <button onClick={handleSavePacking} className="px-3 py-1.5 rounded bg-slate-900 text-white inline-flex items-center gap-1">
+                      <button type="submit" className="px-3 py-1.5 rounded bg-slate-900 text-white inline-flex items-center gap-1">
                         <Save size={14} />
                         <span>Simpan</span>
                       </button>
-                      <button onClick={() => { resetMasterForms(); setMasterFormVisible((prev) => ({ ...prev, packing: false })); }} className="px-3 py-1.5 rounded border inline-flex items-center gap-1">
+                      <button type="button" onClick={() => { resetMasterForms(); setMasterFormVisible((prev) => ({ ...prev, packing: false })); }} className="px-3 py-1.5 rounded border inline-flex items-center gap-1">
                         <XIcon size={14} />
                         <span>Batal</span>
                       </button>
                     </div>
+                    </form>
                   </>
                 )}
-                <table className="min-w-full text-xs">
+                <div className="overflow-x-auto">
+                <table className="min-w-full whitespace-nowrap text-xs">
                   <thead className="bg-slate-100 text-slate-600">
                     <tr>
                       <th className="text-left p-2">Code</th>
                       <th className="text-left p-2">Name</th>
+                      <th className="text-left p-2">Jenis</th>
+                      <th className="text-left p-2">Ukuran luar (P × L × T)</th>
+                      <th className="text-left p-2">Ukuran dalam (P × L × T)</th>
+                      <th className="text-right p-2">Berat kosong</th>
+                      <th className="text-right p-2">Batas muatan</th>
+                      <th className="text-right p-2">Box/dus per dolly</th>
                       <th className="text-left p-2">Actions</th>
                     </tr>
                   </thead>
@@ -3542,11 +3667,17 @@ const TabMasterRef = (props) => {
                       <tr key={packing.code} className="border-t">
                         <td className="p-2">{packing.code}</td>
                         <td className="p-2">{packing.name}</td>
+                        <td className="p-2">{packingTypeLabels[packing.specifications?.type] || '–'}</td>
+                        <td className="p-2">{formatPackingSize(packing.specifications, 'outer')}</td>
+                        <td className="p-2">{formatPackingSize(packing.specifications, 'inner')}</td>
+                        <td className="p-2 text-right">{packing.specifications?.tareKg != null ? `${packing.specifications.tareKg} kg` : '–'}</td>
+                        <td className="p-2 text-right">{packing.specifications?.maxLoadKg != null ? `${packing.specifications.maxLoadKg} kg` : '–'}</td>
+                        <td className="p-2 text-right">{packing.specifications?.boxesPerDolly ?? '–'}</td>
                         <td className="p-2">
                           {allowMasterEdit ? (
                             <div className="flex gap-2">
                               <button
-                                onClick={() => { setPackingForm({ code: packing.code, name: packing.name }); setEditingPackingCode(packing.code); setMasterFormVisible((prev) => ({ ...prev, packing: true })); }}
+                                onClick={() => { setPackingForm({ code: packing.code, name: packing.name, specifications: packing.specifications }); setEditingPackingCode(packing.code); setMasterFormVisible((prev) => ({ ...prev, packing: true })); }}
                                 className="inline-flex items-center gap-1 text-indigo-600 hover:text-indigo-700"
                                 title="Edit"
                                 aria-label="Edit"
@@ -3572,6 +3703,7 @@ const TabMasterRef = (props) => {
                     ))}
                   </tbody>
                 </table>
+                </div>
                 {renderLocalPagination(packingPage)}
               </div>
               )}

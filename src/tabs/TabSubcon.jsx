@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Factory, RefreshCw, Truck, X } from 'lucide-react';
+import { Factory, RefreshCw, Settings, Truck, X } from 'lucide-react';
 import { QRCodeCanvas } from 'qrcode.react';
 import logoPrl from '../assets/kop-mrp.png';
+import PackingLoadFields from '../components/PackingLoadFields';
+import PackingFlowSettings from './PackingFlowSettings';
 
 const TabSubcon = (props) => {
   const {
@@ -11,11 +13,14 @@ const TabSubcon = (props) => {
     masterItems,
     masterProcesses,
     canEditSchedules,
+    canManageMaster,
+    user,
     canViewReport,
     formatDateID,
     formatNumber0,
     showToastMessage,
   } = props;
+  const canManagePackingFlow = canManageMaster || user?.role === 'admin' || user?.permissions?.managePackingAssets === true;
 
   const today = useMemo(() => new Date().toISOString().slice(0, 10), []);
   const monthRange = useMemo(() => {
@@ -120,6 +125,8 @@ const TabSubcon = (props) => {
   });
   const [deliveryFilter, setDeliveryFilter] = useState({ vendorId: '', start: '', end: '' });
   const [deliverySaving, setDeliverySaving] = useState(false);
+  const [deliveryPacking, setDeliveryPacking] = useState({ assets: [], customer: [] });
+  const [deliveryPackingChecking, setDeliveryPackingChecking] = useState(false);
   const [deliveriesLoading, setDeliveriesLoading] = useState(false);
   const [deliveries, setDeliveries] = useState([]);
   const [showDeliveryForm, setShowDeliveryForm] = useState(false);
@@ -489,6 +496,7 @@ const TabSubcon = (props) => {
   }, [selectedDo, maxFgFromDo, receiptForm.qty]);
 
   const handleSubmitDelivery = async () => {
+    if (deliverySaving || deliveryPackingChecking) return;
     if (!canEditSchedules) {
       notify('Anda tidak memiliki akses untuk mengirim Subcon.');
       return;
@@ -507,6 +515,7 @@ const TabSubcon = (props) => {
         deliveryDate: deliveryForm.date || today,
         reference: deliveryForm.reference,
         notes: deliveryForm.notes,
+        packing: { assetIds: deliveryPacking.assets.map((asset) => asset.id), partner: deliveryPacking.customer },
       };
       const result = await apiFetch('/api/subcon/deliveries', {
         method: 'POST',
@@ -515,7 +524,12 @@ const TabSubcon = (props) => {
       const sjNumber = result?.delivery?.sj_number || '-';
       notify(`RM terkirim ke Subcon. SJ ${sjNumber}. Qty ${formatNumber(qtyNumber)}.`);
       setDeliveryForm((prev) => ({ ...prev, qty: '', reference: '', notes: '' }));
+      setDeliveryPacking({ assets: [], customer: [] });
       setDeliveryRefAuto(true);
+      if (result?.delivery) {
+        setPrintDelivery(result.delivery);
+        setPrintOpen(true);
+      }
       if (result?.consumed?.length) {
         notify(`Stok main terpotong ${formatNumber(qtyNumber)} (FIFO).`);
       }
@@ -629,6 +643,7 @@ const TabSubcon = (props) => {
           { key: 'delivery', label: 'Subcon Delivery', icon: <Truck size={14} /> },
           { key: 'receipt', label: 'Subcon Receipt', icon: <Factory size={14} /> },
           { key: 'stock-card', label: 'Subcon Stock Card', icon: <RefreshCw size={14} /> },
+          ...(canManagePackingFlow ? [{ key: 'packing-settings', label: 'Pengaturan Packing', icon: <Settings size={14} /> }] : []),
         ].map((tab) => (
           <button
             key={tab.key}
@@ -649,6 +664,7 @@ const TabSubcon = (props) => {
           <option key={`vendor-${vendor.id}`} value={vendor.id}>{vendor.name}</option>
         ))}
       </datalist>
+      {subconTab === 'packing-settings' && canManagePackingFlow && <PackingFlowSettings apiFetch={apiFetch} />}
 
       {subconTab === 'routing' && (
         <div className="space-y-4">
@@ -734,14 +750,20 @@ const TabSubcon = (props) => {
                     list="subcon-vendor-options"
                     placeholder="Vendor Subcon (id/nama)"
                     value={deliveryForm.vendorId}
-                    onChange={(e) => setDeliveryForm((prev) => ({ ...prev, vendorId: e.target.value }))}
+                    onChange={(e) => {
+                      setDeliveryForm((prev) => ({ ...prev, vendorId: e.target.value }));
+                      setDeliveryPacking((current) => ({ ...current, customer: [] }));
+                    }}
                   />
                   <input
                     className="border rounded px-3 py-2"
                     list="subcon-rm-options"
                     placeholder="Item RM (kode/nama)"
                     value={deliveryForm.itemCode}
-                    onChange={(e) => setDeliveryForm((prev) => ({ ...prev, itemCode: e.target.value }))}
+                    onChange={(e) => {
+                      setDeliveryForm((prev) => ({ ...prev, itemCode: e.target.value }));
+                      setDeliveryPacking((current) => ({ ...current, customer: [] }));
+                    }}
                   />
                   <input
                     type="number"
@@ -782,17 +804,23 @@ const TabSubcon = (props) => {
                     <option key={`rm-${item.code}`} value={item.code}>{item.name}</option>
                   ))}
                 </datalist>
+                <PackingLoadFields apiFetch={apiFetch} value={deliveryPacking} onChange={setDeliveryPacking} flow="subcon"
+                  partner={subconVendors.find((row) => [row.id, row.name].includes(deliveryForm.vendorId.trim()))?.id || ''}
+                  items={[{ code: masterItems.find((row) => [row.code, row.name].includes(deliveryForm.itemCode.trim()))?.code || deliveryForm.itemCode.trim(), quantity: deliveryForm.qty }]}
+                  disabled={deliverySaving} onChecking={setDeliveryPackingChecking} />
                 <div className="flex gap-2 text-xs">
                   <button
                     onClick={handleSubmitDelivery}
-                    disabled={deliverySaving}
+                    disabled={deliverySaving || deliveryPackingChecking}
                     className="px-3 py-1.5 rounded bg-slate-900 text-white disabled:opacity-70"
                   >
                     {deliverySaving ? 'Menyimpan...' : 'Kirim RM'}
                   </button>
                   <button
+                    disabled={deliverySaving || deliveryPackingChecking}
                     onClick={() => {
                       setDeliveryForm({ vendorId: '', itemCode: '', qty: '', date: today, reference: '', notes: '' });
+                      setDeliveryPacking({ assets: [], customer: [] });
                       setDeliveryRefAuto(true);
                     }}
                     className="px-3 py-1.5 rounded border"
@@ -801,6 +829,7 @@ const TabSubcon = (props) => {
                   </button>
                   <button
                     type="button"
+                    disabled={deliverySaving || deliveryPackingChecking}
                     onClick={() => setShowDeliveryForm(false)}
                     className="px-3 py-1.5 rounded border"
                   >
@@ -1574,6 +1603,19 @@ const TabSubcon = (props) => {
                       </tr>
                     </tbody>
                   </table>
+                  {!!activePrintRow.packing?.length && <div className="mt-4">
+                    <h3 className="mb-1 font-semibold">Rincian Packing</h3>
+                    <table className="w-full border border-slate-200 text-xs">
+                      <thead className="bg-slate-50"><tr>
+                        <th className="p-2 text-left">Kode</th><th className="p-2 text-left">Tipe packing</th>
+                        <th className="p-2 text-left">Pemilik</th><th className="p-2 text-right">Jumlah wadah</th>
+                      </tr></thead>
+                      <tbody>{activePrintRow.packing.map((row) => <tr key={`${row.owner}:${row.packing_code}`} className="border-t">
+                        <td className="p-2">{row.packing_code}</td><td className="p-2">{row.packing_name}</td>
+                        <td className="p-2">{row.owner === 'subcon' ? 'Subcon' : 'MRP'}</td><td className="p-2 text-right">{formatNumber(row.quantity)}</td>
+                      </tr>)}</tbody>
+                    </table>
+                  </div>}
                   <div className="mt-8 grid grid-cols-3 gap-4 text-center text-[10px]">
                     <div className="border border-slate-200 p-3 h-24 flex flex-col justify-between">
                       <div className="font-semibold">Pengirim / Gudang</div>

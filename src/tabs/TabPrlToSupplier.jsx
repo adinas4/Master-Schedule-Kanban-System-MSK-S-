@@ -1,8 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Calendar, Loader2, Printer, RefreshCw, Search, Users, X } from 'lucide-react';
+import { Calendar, Download, Loader2, Mail, Printer, RefreshCw, Search, Users, X } from 'lucide-react';
 import logoMatra from '../assets/logo-matra.png';
 import logoPrl from '../assets/kop-mrp.png';
 import { buildModelMap, formatModelCodes, parseModelCodes } from '../utils/modelUtils';
+import { downloadPrlFailureReport } from '../utils/prlFailureDownload';
+import { getPrlFluctuation } from '../utils/prlFluctuation';
+import { buildPrlPdf, formatPrlAmount } from '../utils/prlPdf';
 
 const monthLabelMap = {
   jan: 'JAN',
@@ -36,13 +39,6 @@ const monthKeyToIndex = {
 
 const pad2 = (value) => String(value).padStart(2, '0');
 
-const escapeHtml = (value) => String(value ?? '')
-  .replaceAll('&', '&amp;')
-  .replaceAll('<', '&lt;')
-  .replaceAll('>', '&gt;')
-  .replaceAll('"', '&quot;')
-  .replaceAll("'", '&#39;');
-
 const formatNumber = (value, digits = 0) => {
   const numeric = Number(value || 0);
   if (!Number.isFinite(numeric)) return '0';
@@ -52,15 +48,16 @@ const formatNumber = (value, digits = 0) => {
 
 const PRL_FORECAST_TIMEOUT_MS = 180000;
 
-const getDefaultFocusPeriod = (sourceYear) => {
+const getDefaultFocusPeriod = (sourceYear, sourceMonth) => {
   const now = new Date();
   const year = Number(sourceYear) || now.getFullYear();
-  const month = String(now.getMonth() + 1).padStart(2, '0');
+  const month = pad2(monthKeyToIndex[String(sourceMonth || '').toLowerCase()] || now.getMonth() + 1);
   return `${year}-${month}`;
 };
 
 const TabPrlToSupplier = ({
   apiFetch,
+  canEmailPrl,
   canViewPrl,
   currentYear,
   initialReport,
@@ -68,18 +65,23 @@ const TabPrlToSupplier = ({
   masterVendors,
   prlFilters,
   showToastMessage,
+  onForecastFailure,
 }) => {
-  const [supplier, setSupplier] = useState('');
-  const [focusPeriod, setFocusPeriod] = useState(getDefaultFocusPeriod(prlFilters?.year || currentYear));
+  const [supplier, setSupplier] = useState(() => String(prlFilters?.supplier || '').trim());
+  const [focusPeriod, setFocusPeriod] = useState(() => getDefaultFocusPeriod(prlFilters?.year || currentYear, prlFilters?.month));
   const [report, setReport] = useState(() => initialReport || null);
   const [loading, setLoading] = useState(false);
+  const [sendingEmail, setSendingEmail] = useState(false);
+  const [printingPdf, setPrintingPdf] = useState(false);
   const [error, setError] = useState('');
   const [loadSummary, setLoadSummary] = useState(null);
+  const [downloadingSkipped, setDownloadingSkipped] = useState(false);
   const [tablePagination, setTablePagination] = useState({ page: 1, perPage: 25 });
   const monthKeyByIndex = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
   const masterModelMap = useMemo(() => buildModelMap(masterModels || []), [masterModels]);
+  const emailReviewRef = useRef(null);
   const loadReportSeqRef = useRef(0);
-  const loadedReportKeyRef = useRef(initialReport?.__previewCacheKey || '');
+  const loadedReportKeyRef = useRef(canEmailPrl && prlFilters?.supplier && !initialReport?.email ? '' : initialReport?.__previewCacheKey || '');
 
   useEffect(() => {
     const currentSupplier = String(prlFilters?.supplier || '').trim();
@@ -127,9 +129,11 @@ const TabPrlToSupplier = ({
     if (!initialReport) return;
     if (initialReport.__previewCacheKey !== currentPreviewCacheKey) return;
     setReport(initialReport);
-    loadedReportKeyRef.current = initialReport.__previewCacheKey || currentPreviewCacheKey;
+    if (!canEmailPrl || !supplier || initialReport.email) {
+      loadedReportKeyRef.current = initialReport.__previewCacheKey || currentPreviewCacheKey;
+    }
     setError('');
-  }, [currentPreviewCacheKey, initialReport]);
+  }, [canEmailPrl, currentPreviewCacheKey, initialReport, supplier]);
 
   const resolveModelLabel = useCallback((rawModel) => {
     const modelText = String(rawModel || '').trim();
@@ -217,9 +221,14 @@ const TabPrlToSupplier = ({
       const params = new URLSearchParams();
       params.set('year', String(focusYear));
       params.set('month', focusMonthKey);
-      if (supplier) params.set('supplier', supplier);
+      params.set('recordFailure', '1');
+      if (supplier) {
+        params.set('supplier', supplier);
+        if (canEmailPrl) params.set('includeEmailStatus', '1');
+      }
       const data = await apiFetch(`/api/prl/forecast-preview?${params.toString()}`, {
         timeoutMs: PRL_FORECAST_TIMEOUT_MS,
+        suppressErrorToast: true,
       });
       if (requestSeq !== loadReportSeqRef.current) return;
       const nextReport = data ? { ...data, __previewCacheKey: currentPreviewCacheKey } : null;
@@ -229,7 +238,7 @@ const TabPrlToSupplier = ({
       const focusMonthRows = fetchedRows.filter((row) => Number(row?.months?.n || 0) > 0);
       const skippedRows = fetchedRows.filter((row) => Number(row?.months?.n || 0) <= 0);
       const summaryMessage = fetchedRows.length > 0
-        ? `Kalkulasi BOM selesai. Total Items: ${fetchedRows.length}, Updated: ${focusMonthRows.length}, Skipped: ${skippedRows.length}.`
+        ? `Kalkulasi BOM selesai. Total item: ${fetchedRows.length}, qty aktif > 0: ${focusMonthRows.length}, qty 0: ${skippedRows.length}.`
         : 'Kalkulasi BOM selesai. Tidak ada item yang masuk ke BOM aktif bulan ini.';
       setLoadSummary({
         open: true,
@@ -240,19 +249,23 @@ const TabPrlToSupplier = ({
         skipped: skippedRows.length,
         detailRows: skippedRows.map((row, index) => ({
           rowNumber: index + 1,
+          uniq: row?.itemCode || '-',
           partNo: row?.partNo || row?.itemCode || '-',
           description: row?.description || '-',
+          model: resolveModelLabel(row?.model),
           calculatedQty: Number(row?.months?.n || 0),
-          reason: 'Calculated qty kosong / tidak masuk BOM aktif bulan ini.',
+          reason: row?.skipReason || 'Qty periode ini 0. Periksa forecast parent, BOM aktif, dan alokasi supplier.',
+          warnings: Array.isArray(row?.skipDataWarnings) ? row.skipDataWarnings : [],
           note: row?.parentPlanNote || '',
           parentTooltip: Array.isArray(row?.parentPlanParents) && row.parentPlanParents.length > 0
             ? row.parentPlanParents
-              .map((parent) => `${parent.parentCode || '-'}${parent.parentName ? ` - ${parent.parentName}` : ''}: ${formatNumber(parent.parentPlanQty || 0, 0)}`)
+              .map((parent) => `${parent.parentCode || '-'}${parent.parentName ? ` - ${parent.parentName}` : ''}: forecast ${parent.parentForecastStatus === 'missing' ? 'tidak tersedia' : formatNumber(parent.parentPlanQty || 0, 0)}, qty BOM ${formatNumber(parent.quantity || 0, 3)}`)
               .join('\n')
             : '',
         })),
       });
     } catch (requestError) {
+      onForecastFailure?.();
       if (requestSeq !== loadReportSeqRef.current) return;
       const message = requestError?.message || 'Gagal memuat forecast supplier.';
       setError(message);
@@ -266,273 +279,195 @@ const TabPrlToSupplier = ({
         skipped: 0,
         detailRows: [],
       });
+      try {
+        const fileName = await downloadPrlFailureReport({
+          operation: 'Forecast_PRL',
+          year: focusYear,
+          month: focusMonthKey,
+          monthLabel: focusMonthLabel,
+          supplier: selectedSupplierName,
+          error: requestError,
+        });
+        showToastMessage?.(`Forecast gagal. Laporan otomatis didownload: ${fileName}.`);
+      } catch (downloadError) {
+        console.error('Gagal membuat laporan error forecast PRL:', downloadError);
+        showToastMessage?.(`Forecast gagal: ${message}. Laporan gagal tidak dapat didownload.`);
+      }
     } finally {
       if (requestSeq === loadReportSeqRef.current) {
         setLoading(false);
       }
     }
-  }, [apiFetch, currentPreviewCacheKey, focusMonthKey, focusYear, supplier]);
+  }, [apiFetch, canEmailPrl, currentPreviewCacheKey, focusMonthKey, focusMonthLabel, focusYear, onForecastFailure, resolveModelLabel, selectedSupplierName, showToastMessage, supplier]);
 
   useEffect(() => () => {
     loadReportSeqRef.current += 1;
   }, []);
 
+  const handleDownloadSkipped = useCallback(async () => {
+    const detailRows = Array.isArray(loadSummary?.detailRows) ? loadSummary.detailRows : [];
+    if (detailRows.length === 0 || downloadingSkipped) return;
+
+    setDownloadingSkipped(true);
+    try {
+      const xlsxModule = await import('xlsx');
+      const XLSX = xlsxModule.default || xlsxModule;
+      const workbook = XLSX.utils.book_new();
+      const summaryRows = [
+        { Informasi: 'Supplier', Nilai: selectedSupplierName },
+        { Informasi: 'Periode', Nilai: `${focusMonthLabel} ${focusYear}` },
+        { Informasi: 'Total Items', Nilai: Number(loadSummary?.totalItems || 0) },
+        { Informasi: 'Qty aktif (>0)', Nilai: Number(loadSummary?.updated || 0) },
+        { Informasi: 'Qty 0', Nilai: Number(loadSummary?.skipped || 0) },
+        { Informasi: 'Waktu Download', Nilai: new Date().toLocaleString('id-ID') },
+      ];
+      const exportRows = detailRows.map((row, index) => ({
+        Row: row.rowNumber || index + 1,
+        Uniq: row.uniq || '-',
+        'Part No': row.partNo || '-',
+        'Part Name': row.description || '-',
+        Model: row.model || '-',
+        'Qty Aktif': Number(row.calculatedQty || 0),
+        'Alasan Qty 0': row.reason || '-',
+        'Peringatan Data Master': (row.warnings || []).join('; '),
+        Catatan: row.note || '',
+        'Detail Parent Production Plan': row.parentTooltip || '',
+        'Status Review': '',
+        'Catatan / Perbaikan': '',
+      }));
+
+      const summarySheet = XLSX.utils.json_to_sheet(summaryRows);
+      summarySheet['!cols'] = [{ wch: 20 }, { wch: 42 }];
+
+      const detailSheet = XLSX.utils.json_to_sheet(exportRows);
+      detailSheet['!cols'] = [
+        { wch: 8 },
+        { wch: 20 },
+        { wch: 24 },
+        { wch: 42 },
+        { wch: 24 },
+        { wch: 12 },
+        { wch: 46 },
+        { wch: 48 },
+        { wch: 32 },
+        { wch: 55 },
+        { wch: 20 },
+        { wch: 42 },
+      ];
+      detailSheet['!autofilter'] = { ref: detailSheet['!ref'] };
+      detailSheet['!freeze'] = { xSplit: 0, ySplit: 1 };
+
+      XLSX.utils.book_append_sheet(workbook, summarySheet, 'Ringkasan');
+      XLSX.utils.book_append_sheet(workbook, detailSheet, 'Detail Skipped');
+
+      const supplierSlug = String(supplier || 'all-suppliers')
+        .trim()
+        .replace(/[^a-zA-Z0-9_-]+/g, '-')
+        .replace(/^-+|-+$/g, '') || 'all-suppliers';
+      XLSX.writeFile(
+        workbook,
+        `PRL_Skipped_${focusYear}_${focusMonthLabel}_${supplierSlug}.xlsx`,
+      );
+      showToastMessage?.(`${detailRows.length} item skipped berhasil didownload.`);
+    } catch (downloadError) {
+      showToastMessage?.(downloadError?.message || 'Gagal membuat file detail skipped.');
+    } finally {
+      setDownloadingSkipped(false);
+    }
+  }, [
+    downloadingSkipped,
+    focusMonthLabel,
+    focusYear,
+    loadSummary,
+    selectedSupplierName,
+    showToastMessage,
+    supplier,
+  ]);
+
   useEffect(() => {
     if (!canViewPrl) return;
     if (!focusMonthKey) return;
-    if (!supplier && supplierOptions.length === 0) {
-      loadReport();
-      return;
-    }
-    if (!supplier && supplierOptions.length > 0) return;
     loadReport();
-  }, [canViewPrl, focusMonthKey, loadReport, supplier, supplierOptions.length]);
+  }, [canViewPrl, focusMonthKey, loadReport]);
 
-  const buildPrintHtml = () => {
-    if (!report) return '';
-    const rows = Array.isArray(report.rows) ? report.rows : [];
-    const monthSlots = Array.isArray(report.monthSlots) ? report.monthSlots : [];
-    const supplierInfo = report.supplier || {};
-    const documentNumber = String(report.documentNumber || '').trim();
-    const printDate = String(report.printDate || new Date().toLocaleDateString('id-ID')).trim();
-    const rowsHtml = rows.map((row, index) => `
-      <tr>
-        <td class="center">${index + 1}</td>
-        <td class="left">
-          <div class="part-code">${escapeHtml(row.partNo || row.itemCode || '-')}</div>
-          <div class="part-meta">Model: ${escapeHtml(resolveModelLabel(row.model))} | Uniq: ${escapeHtml(row.itemCode || '-')}</div>
-          <div class="part-desc">${escapeHtml(row.description || '-')}</div>
-        </td>
-        <td class="center">${escapeHtml(resolveModelLabel(row.model))}</td>
-        <td class="center">${formatNumber(row.snp, 0)}</td>
-        <td class="center">${formatNumber(row.qtyDayMinusOne, 0)}</td>
-        <td class="center">${formatNumber(row.qtyDayCurrent, 0)}</td>
-        <td class="center">${escapeHtml(row.uom || '-')}</td>
-        <td class="center">${escapeHtml(row.typePack || '-')}</td>
-        <td class="center">${formatNumber(row.weekI, 0)}</td>
-        <td class="center">${formatNumber(row.weekII, 0)}</td>
-        <td class="center">${formatNumber(row.weekIII, 0)}</td>
-        <td class="center">${formatNumber(row.weekIV, 0)}</td>
-        <td class="center">${formatNumber(row.months?.nMinus1, 0)}</td>
-        <td class="center">${formatNumber(row.months?.n, 0)}</td>
-        <td class="center">${formatNumber(row.months?.nPlus1, 0)}</td>
-        <td class="center">${formatNumber(row.months?.nPlus2, 0)}</td>
-        <td class="center">${formatNumber(row.months?.nPlus3, 0)}</td>
-        <td class="center">${row.fluctuation === null || row.fluctuation === undefined ? '-' : `${formatNumber(row.fluctuation, 0)}%`}</td>
-      </tr>
-    `).join('');
-    return `
-      <!doctype html>
-      <html>
-      <head>
-        <meta charset="utf-8" />
-        <title>${escapeHtml(documentNumber || 'PRL to Supplier')}</title>
-        <style>
-          @page { size: A4 landscape; margin: 5mm; }
-          html, body { margin: 0; padding: 0; font-family: Arial, Helvetica, sans-serif; color: #1f2937; }
-          body { background: #fff; }
-          .toolbar { display: flex; justify-content: flex-end; gap: 8px; padding: 10px 12px 0; }
-          .btn { border: 1px solid #94a3b8; background: #fff; color: #0f172a; padding: 8px 12px; border-radius: 6px; font-size: 12px; cursor: pointer; }
-          .btn.primary { background: #0f172a; color: #fff; border-color: #0f172a; }
-          .page { padding: 4px 6px 8px; }
-          .header { display: grid; grid-template-columns: 1.55fr 0.68fr 1.05fr; gap: 6px; align-items: start; }
-          .brand { display: flex; gap: 8px; align-items: flex-start; }
-          .brand img { width: 48px; height: 48px; object-fit: contain; }
-          .brand-text { font-size: 11px; line-height: 1.05; }
-          .brand-title { font-size: 15px; font-weight: 700; margin-bottom: 1px; letter-spacing: 0.2px; }
-          .brand-sub { font-size: 9px; color: #334155; line-height: 1.05; }
-          .doc-box { border: 1px solid #7c8796; width: 156px; margin: 0 auto; text-align: center; }
-          .doc-box .label { background: #6b7280; color: #fff; font-size: 9px; padding: 4px 6px; font-weight: 700; }
-          .doc-box .value { padding: 10px 6px; font-size: 13px; font-weight: 700; line-height: 1.15; }
-          .period-box { border: 1px solid #cbd5e1; border-radius: 6px; padding: 6px 8px; font-size: 9px; line-height: 1.35; color: #334155; background: #f8fafc; }
-          .period-box strong { color: #0f172a; }
-          .meta { display: flex; justify-content: space-between; margin: 6px 0 5px; font-size: 9px; line-height: 1.2; }
-          .meta-left div { margin-bottom: 1px; }
-          .meta-right { text-align: right; }
-          .separator { border-top: 1px solid #cbd5e1; margin: 5px 0 6px; }
-          .forecast-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 8px; }
-          .forecast-table th, .forecast-table td { border: 1px solid #c8d0da; padding: 2px 3px; font-size: 8px; vertical-align: middle; }
-          .forecast-table th { background: #eef2f7; font-size: 8px; font-weight: 700; text-align: center; line-height: 1.05; }
-          td.center { text-align: center; }
-          td.left { text-align: left; }
-          .part-code { font-weight: 700; font-size: 7px; line-height: 1.05; }
-          .part-meta { font-size: 6px; color: #475569; margin-top: 1px; line-height: 1.05; }
-          .part-desc { font-size: 6px; color: #374151; margin-top: 1px; line-height: 1.05; }
-          .foot { margin-top: 5px; font-size: 7px; color: #6b7280; display: flex; justify-content: space-between; }
-          @media print {
-            .toolbar { display: none !important; }
-            body { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-            .page { padding: 0; }
-            .pagination-component { display: none !important; }
-            .forecast-table { font-size: 7.5px; }
-            .forecast-table th, .forecast-table td { font-size: 7.5px; }
-          }
-        </style>
-      </head>
-      <body>
-        <div class="toolbar">
-          <button class="btn primary" id="printBtn">Cetak Dokumen</button>
-          <button class="btn" id="closeBtn">Tutup</button>
-        </div>
-        <div class="page">
-          <div class="header">
-            <div class="brand">
-              <img src="${logoPrl || logoMatra}" alt="Logo PT Matra Roda Piranti" />
-              <div class="brand-text">
-                <div class="brand-title">PT. MATRA RODA PIRANTI</div>
-                <div class="brand-sub">PRODUCTION CONTROL DEPARTMENT</div>
-                <div class="brand-sub">PART PROCUREMENT &amp; LOGISTIC DEPARTMENT</div>
-                <div style="margin-top:6px;font-size:10px;line-height:1.25;">
-                  <div><strong>FORECAST ORDER</strong></div>
-                  <div>MONTH : ${escapeHtml(monthLabelMap[focusMonthKey] || focusMonthKey.toUpperCase())}</div>
-                  <div>SUPPLIER : ${escapeHtml(String(supplierInfo.name || selectedSupplierName || 'All Suppliers'))}</div>
-                  <div>CODE : ${escapeHtml(String(supplierInfo.code || supplier || 'ALL'))}</div>
-                </div>
-              </div>
-            </div>
-            <div class="doc-box">
-              <div class="label">#PRL NUMBER</div>
-              <div class="value">${escapeHtml(documentNumber)}</div>
-            </div>
-            <div class="period-box">
-              <div><strong>FORECAST ORDER</strong></div>
-              <div>MONTH : ${escapeHtml(monthLabelMap[focusMonthKey] || focusMonthKey.toUpperCase())}</div>
-              <div>SUPPLIER : ${escapeHtml(String(supplierInfo.name || selectedSupplierName || 'All Suppliers'))}</div>
-              <div>CODE : ${escapeHtml(String(supplierInfo.code || supplier || 'ALL'))}</div>
-            </div>
-          </div>
-          <div class="meta">
-            <div class="meta-left">
-              <div><strong>Working Days:</strong> ${formatNumber(report.workingDays || 0, 0)} HK</div>
-              <div><strong>Month Focus:</strong> ${escapeHtml(monthLabelMap[focusMonthKey] || focusMonthKey.toUpperCase())}</div>
-              <div><strong>Document No:</strong> ${escapeHtml(documentNumber)}</div>
-            </div>
-            <div class="meta-right">
-              <div>PRINT DATE : ${escapeHtml(printDate)}</div>
-              <div>Total Item : ${rows.length}</div>
-            </div>
-          </div>
-          <div class="separator"></div>
-          <table class="forecast-table">
-            <colgroup>
-              <col style="width: 3%;" />
-              <col style="width: 18%;" />
-              <col style="width: 5%;" />
-              <col style="width: 4%;" />
-              <col style="width: 4%;" />
-              <col style="width: 4%;" />
-              <col style="width: 4%;" />
-              <col style="width: 5%;" />
-              <col style="width: 4%;" />
-              <col style="width: 4%;" />
-              <col style="width: 4%;" />
-              <col style="width: 4%;" />
-              <col style="width: 4%;" />
-              <col style="width: 4%;" />
-              <col style="width: 4%;" />
-              <col style="width: 4%;" />
-              <col style="width: 4%;" />
-              <col style="width: 4%;" />
-            </colgroup>
-            <thead>
-              <tr>
-                <th rowspan="2" style="width: 3%;">No</th>
-                <th rowspan="2" style="width: 18%; min-width: 200px;">Part No / Deskripsi</th>
-                <th rowspan="2" style="width: 5%;">Model</th>
-                <th rowspan="2" style="width: 4%;">SNP</th>
-                <th colspan="2" style="width: 8%;">QTY/DAY</th>
-                <th rowspan="2" style="width: 4%;">UOM</th>
-                <th rowspan="2" style="width: 5%;">Type Pack</th>
-                <th colspan="4" style="width: 16%;">QTY/WEEK</th>
-                <th rowspan="2" style="width: 4%;">N-1<br>${escapeHtml(monthSlots[0]?.monthLabel || '-')}<br>(${formatNumber(monthSlots[0]?.workingDays || 0, 0)} HK)</th>
-                <th rowspan="2" style="width: 4%;">N<br>${escapeHtml(monthSlots[1]?.monthLabel || '-')}<br>(${formatNumber(monthSlots[1]?.workingDays || 0, 0)} HK)</th>
-                <th rowspan="2" style="width: 4%;">N+1<br>${escapeHtml(monthSlots[2]?.monthLabel || '-')}<br>(${formatNumber(monthSlots[2]?.workingDays || 0, 0)} HK)</th>
-                <th rowspan="2" style="width: 4%;">N+2<br>${escapeHtml(monthSlots[3]?.monthLabel || '-')}<br>(${formatNumber(monthSlots[3]?.workingDays || 0, 0)} HK)</th>
-                <th rowspan="2" style="width: 4%;">N+3<br>${escapeHtml(monthSlots[4]?.monthLabel || '-')}<br>(${formatNumber(monthSlots[4]?.workingDays || 0, 0)} HK)</th>
-                <th rowspan="2" style="width: 4%;">Fluctuation<br>(N-1 &gt; N)</th>
-              </tr>
-              <tr>
-                <th style="width: 4%;">N-1</th>
-                <th style="width: 4%;">N</th>
-                <th style="width: 4%;">I</th>
-                <th style="width: 4%;">II</th>
-                <th style="width: 4%;">III</th>
-                <th style="width: 4%;">IV</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${rowsHtml}
-            </tbody>
-          </table>
-          <div class="foot">
-            <div>Dokumen ini dapat dicetak langsung melalui tombol Cetak Dokumen.</div>
-            <div>Forecast supplier ${escapeHtml(String(supplierInfo.code || supplier || 'ALL'))}</div>
-          </div>
-        </div>
-        <script>
-          const printBtn = document.getElementById('printBtn');
-          const closeBtn = document.getElementById('closeBtn');
-          printBtn?.addEventListener('click', () => window.print());
-          closeBtn?.addEventListener('click', () => window.close());
-        </script>
-      </body>
-      </html>
-    `;
+  const currentReport = report?.__previewCacheKey === currentPreviewCacheKey && !loading && !error ? report : null;
+  const emailState = canEmailPrl && supplier ? currentReport?.email : null;
+  const hadPreviousEmail = Boolean(emailState?.sentAt || emailState?.sendCount > 0);
+  const isEmailRevision = emailState?.status === 'revision';
+  const recipientEmail = String(currentReport?.supplier?.email || '').trim();
+
+  const preparePrlPdf = async () => {
+    const code = String(currentReport.supplier?.code || 'ALL').trim().toUpperCase();
+    const documents = await apiFetch('/api/prl/documents', {
+      method: 'POST',
+      body: {
+        year: currentReport.year,
+        month: currentReport.monthKey,
+        suppliers: [{ code, name: currentReport.supplier?.name }],
+      },
+      suppressErrorToast: true,
+    });
+    const document = documents[code];
+    const pdf = await buildPrlPdf([{
+      ...currentReport,
+      ...document,
+      rows: currentReport.rows.map((row) => ({ ...row, model: resolveModelLabel(row.model) })),
+    }], { logoUrl: logoPrl || logoMatra });
+    return { pdf, document };
   };
 
-  const handlePrint = () => {
-    if (!report || !Array.isArray(report.rows) || report.rows.length === 0) {
-      showToastMessage('Tidak ada data forecast untuk dicetak.');
+  const sendPrlEmail = async () => {
+    if (!emailState || !reportRows.length || sendingEmail || printingPdf) return;
+    const resend = emailState.status === 'sent';
+    setSendingEmail(true);
+    try {
+      const { pdf } = await preparePrlPdf();
+      const result = await apiFetch('/api/prl/send-pdf-email', {
+        method: 'POST',
+        body: {
+          supplier: currentReport.supplier.code,
+          year: currentReport.year,
+          month: currentReport.monthKey,
+          forecastHash: emailState.forecastHash,
+          sendCount: emailState.sendCount,
+          resend,
+          pdfBase64: pdf.output('datauristring').split(',')[1],
+        },
+        timeoutMs: PRL_FORECAST_TIMEOUT_MS,
+        suppressErrorToast: true,
+      });
+      setReport((current) => current?.__previewCacheKey === currentReport.__previewCacheKey
+        && current.email?.forecastHash === emailState.forecastHash ? { ...current, email: result.email } : current);
+      showToastMessage?.(`Email PRL berhasil dikirim ke ${result.email.sentTo}.`);
+    } catch (sendError) {
+      showToastMessage?.(`Gagal mengirim email PRL: ${sendError.message}`);
+    } finally {
+      setSendingEmail(false);
+    }
+  };
+
+  const handleEmail = () => {
+    if (!emailState || !reportRows.length || sendingEmail || printingPdf) return;
+    if (hadPreviousEmail) {
+      emailReviewRef.current?.showModal();
       return;
     }
-    const html = buildPrintHtml();
-    if (!html) {
-      showToastMessage('Preview cetak gagal disiapkan.');
-      return;
+    if (window.confirm(`Kirim tautan PDF PRL ${currentReport.monthLabel} ke ${selectedSupplierName} melalui email Master Supplier?`)) {
+      void sendPrlEmail();
     }
-    const iframe = document.createElement('iframe');
-    iframe.style.position = 'fixed';
-    iframe.style.right = '0';
-    iframe.style.bottom = '0';
-    iframe.style.width = '0';
-    iframe.style.height = '0';
-    iframe.style.border = '0';
-    iframe.style.visibility = 'hidden';
-    iframe.setAttribute('aria-hidden', 'true');
-    iframe.srcdoc = `${html}
-      <script>
-        window.addEventListener('load', () => {
-          setTimeout(() => window.print(), 250);
-        });
-      </script>
-    `;
-    const cleanup = () => {
-      try {
-        iframe.remove();
-      } catch {
-        if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
-      }
-    };
-    iframe.onload = () => {
-      const frameWindow = iframe.contentWindow;
-      if (!frameWindow) return;
-      const done = () => {
-        cleanup();
-      };
-      frameWindow.addEventListener('afterprint', done, { once: true });
-      try {
-        const fontsReady = frameWindow.document?.fonts?.ready;
-        if (fontsReady && typeof fontsReady.then === 'function') {
-          fontsReady.finally(() => setTimeout(() => frameWindow.print(), 150));
-        } else {
-          setTimeout(() => frameWindow.print(), 150);
-        }
-      } catch {
-        setTimeout(() => frameWindow.print(), 150);
-      }
-      setTimeout(done, 15000);
-    };
-    document.body.appendChild(iframe);
+  };
+
+  const handlePrint = async () => {
+    if (!currentReport || !reportRows.length || printingPdf || sendingEmail) return;
+    setPrintingPdf(true);
+    try {
+      const { pdf, document } = await preparePrlPdf();
+      pdf.save(`${document.documentNumber.replace(/[^a-zA-Z0-9_-]/g, '-')}.pdf`);
+    } catch (printError) {
+      showToastMessage?.(`Gagal menyiapkan PDF PRL: ${printError.message}`);
+    } finally {
+      setPrintingPdf(false);
+    }
   };
 
   if (!canViewPrl) {
@@ -545,6 +480,48 @@ const TabPrlToSupplier = ({
 
   return (
     <div className="space-y-4">
+      {hadPreviousEmail && (
+        <dialog
+          ref={emailReviewRef}
+          aria-labelledby="prl-email-review-title"
+          className="m-auto max-h-[90vh] w-[92vw] max-w-xl overflow-auto rounded-2xl border border-slate-200 bg-white text-slate-900 shadow-2xl backdrop:bg-slate-950/60"
+        >
+          <form onSubmit={(event) => {
+            event.preventDefault();
+            emailReviewRef.current?.close();
+            void sendPrlEmail();
+          }}>
+            <div className="border-b border-slate-200 px-5 py-4">
+              <h2 id="prl-email-review-title" className="text-base font-semibold">Ringkasan Pengiriman Forecast</h2>
+              <p className="mt-1 text-sm text-slate-600">
+                {isEmailRevision ? 'Forecast berubah sejak email terakhir. Tinjau PDF sebelum mengirim revisi.' : 'Versi forecast ini sudah pernah dikirim. Periksa detail sebelum mengirim ulang.'}
+              </p>
+            </div>
+            <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 px-5 py-4 text-sm">
+              <dt className="text-slate-600">Supplier</dt><dd className="font-medium">{selectedSupplierName}</dd>
+              <dt className="text-slate-600">Nomor PRL</dt><dd>{currentReport.documentNumber}</dd>
+              <dt className="text-slate-600">Periode / item</dt><dd>{currentReport.monthLabel} · {reportRows.length} item</dd>
+              <dt className="text-slate-600">Penerima saat ini</dt>
+              <dd className="break-words">{recipientEmail && recipientEmail !== '-' ? recipientEmail : 'Belum diisi di Master Supplier'}</dd>
+              <dt className="text-slate-600">Pengiriman terakhir</dt>
+              <dd>{emailState.sentAt ? new Date(emailState.sentAt).toLocaleString('id-ID') : '-'}</dd>
+              <dt className="text-slate-600">Penerima terakhir</dt><dd className="break-words">{emailState.sentTo || '-'}</dd>
+              <dt className="text-slate-600">Jumlah pengiriman</dt><dd>{emailState.sendCount || 0} kali</dd>
+            </dl>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-slate-50 px-5 py-4">
+              <button type="button" onClick={handlePrint} disabled={printingPdf} className="inline-flex items-center gap-2 rounded-lg px-2 py-2 text-sm font-semibold text-blue-800 hover:bg-blue-50 disabled:opacity-50">
+                {printingPdf ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />} Unduh PDF
+              </button>
+              <div className="ml-auto flex gap-2">
+                <button type="button" onClick={() => emailReviewRef.current?.close()} className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-100">Batal</button>
+                <button type="submit" disabled={printingPdf || !recipientEmail || recipientEmail === '-'} className="rounded-lg bg-blue-700 px-3 py-2 text-sm font-semibold text-white hover:bg-blue-800 disabled:opacity-50">
+                  {isEmailRevision ? 'Kirim Revisi' : 'Kirim Ulang'}
+                </button>
+              </div>
+            </div>
+          </form>
+        </dialog>
+      )}
       {loadSummary?.open && (
         <div className="fixed inset-0 z-[90] flex items-center justify-center bg-slate-950/60 p-4">
           <div className="w-full max-w-3xl rounded-2xl bg-white shadow-2xl">
@@ -554,6 +531,9 @@ const TabPrlToSupplier = ({
                 <div className={`mt-1 text-xs ${loadSummary.status === 'success' ? 'text-emerald-700' : 'text-rose-700'}`}>
                   {loadSummary.message}
                 </div>
+                <p className="mt-1 max-w-2xl text-xs text-slate-500">
+                  Item ditandai jika qty forecast pada periode terpilih bernilai 0. Alasan menjelaskan kondisi forecast parent, BOM aktif, atau alokasi supplier; SNP kosong ditampilkan sebagai peringatan data master.
+                </p>
               </div>
               <button
                 type="button"
@@ -570,25 +550,27 @@ const TabPrlToSupplier = ({
                 <div className="mt-1 font-semibold text-slate-800">{loadSummary.totalItems || 0}</div>
               </div>
               <div className="rounded-xl bg-emerald-50 px-3 py-2">
-                <div className="text-[10px] uppercase tracking-wide text-emerald-600">Updated</div>
+                <div className="text-[10px] uppercase tracking-wide text-emerald-600">Qty Aktif (&gt; 0)</div>
                 <div className="mt-1 font-semibold text-emerald-700">{loadSummary.updated || 0}</div>
               </div>
               <div className="rounded-xl bg-amber-50 px-3 py-2">
-                <div className="text-[10px] uppercase tracking-wide text-amber-600">Skipped</div>
+                <div className="text-[10px] uppercase tracking-wide text-amber-600">Qty 0</div>
                 <div className="mt-1 font-semibold text-amber-700">{loadSummary.skipped || 0}</div>
               </div>
             </div>
             <div className="border-t border-slate-100 px-4 py-3">
               <div className="mb-2 text-xs font-semibold text-slate-700">Detail item tanpa qty aktif</div>
               <div className="max-h-[42vh] overflow-auto rounded-xl border border-slate-200">
-                <table className="min-w-full text-xs">
+                <table className="min-w-[900px] text-xs">
                   <thead className="bg-slate-100 text-slate-600">
                     <tr>
-                      <th className="p-2 text-left">Row</th>
-                      <th className="p-2 text-left">Part No</th>
-                      <th className="p-2 text-left">Deskripsi</th>
-                      <th className="p-2 text-right">Qty Aktif</th>
-                      <th className="p-2 text-left">Reason</th>
+                      <th className="p-2 text-left">No.</th>
+                      <th className="p-2 text-left">UNIQ / Part No</th>
+                      <th className="p-2 text-left">Nama Part</th>
+                      <th className="p-2 text-left">Model</th>
+                      <th className="p-2 text-right">Qty Periode</th>
+                      <th className="p-2 text-left">Penyebab qty 0</th>
+                      <th className="p-2 text-left">Peringatan data</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -596,11 +578,18 @@ const TabPrlToSupplier = ({
                       loadSummary.detailRows.map((row, index) => (
                         <tr key={`${row.partNo || 'row'}-${index}`} className="border-t">
                           <td className="p-2">{row.rowNumber || index + 1}</td>
-                          <td className="p-2">{row.partNo || '-'}</td>
+                          <td className="p-2"><div className="font-semibold">{row.uniq || '-'}</div><div className="text-slate-500">{row.partNo || '-'}</div></td>
                           <td className="p-2">{row.description || '-'}</td>
+                          <td className="p-2">{row.model || '-'}</td>
                           <td className="p-2 text-right">{formatNumber(row.calculatedQty || 0, 0)}</td>
                           <td className="p-2">
-                            <div>{row.reason || '-'}</div>
+                            <div className="min-w-[260px] whitespace-normal">{row.reason || '-'}</div>
+                            {row.parentTooltip && (
+                              <details className="mt-2 text-[11px] text-slate-600">
+                                <summary className="cursor-pointer font-semibold text-sky-700">Lihat forecast parent &amp; qty BOM</summary>
+                                <pre className="mt-1 whitespace-pre-wrap rounded bg-slate-50 p-2 font-sans">{row.parentTooltip}</pre>
+                              </details>
+                            )}
                             {row.note && (
                               <div
                                 className="mt-1 inline-flex rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-700"
@@ -610,11 +599,16 @@ const TabPrlToSupplier = ({
                               </div>
                             )}
                           </td>
+                          <td className="p-2">
+                            {row.warnings?.length
+                              ? <ul className="min-w-[200px] list-inside list-disc space-y-1 text-amber-800">{row.warnings.map((warning) => <li key={warning}>{warning}</li>)}</ul>
+                              : <span className="text-slate-400">-</span>}
+                          </td>
                         </tr>
                       ))
                     ) : (
                       <tr>
-                        <td colSpan={5} className="p-3 text-center text-slate-400">
+                        <td colSpan={7} className="p-3 text-center text-slate-400">
                           Tidak ada item yang di-skip.
                         </td>
                       </tr>
@@ -623,7 +617,16 @@ const TabPrlToSupplier = ({
                 </table>
               </div>
             </div>
-            <div className="flex justify-end border-t border-slate-200 px-4 py-3">
+            <div className="flex items-center justify-between gap-3 border-t border-slate-200 px-4 py-3">
+              <button
+                type="button"
+                onClick={handleDownloadSkipped}
+                disabled={downloadingSkipped || !Array.isArray(loadSummary.detailRows) || loadSummary.detailRows.length === 0}
+                className="inline-flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-700 hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {downloadingSkipped ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
+                {downloadingSkipped ? 'Menyiapkan...' : 'Download Detail Skipped'}
+              </button>
               <button
                 type="button"
                 onClick={() => setLoadSummary(null)}
@@ -652,12 +655,36 @@ const TabPrlToSupplier = ({
             <button
               type="button"
               onClick={handlePrint}
-              className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+              disabled={!currentReport || !reportRows.length || printingPdf || sendingEmail}
+              className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
             >
-              <Printer size={14} /> Cetak ke PDF
+              {printingPdf ? <Loader2 size={14} className="animate-spin" /> : <Printer size={14} />} Cetak ke PDF
             </button>
+            {canEmailPrl && (
+              <button
+                type="button"
+                onClick={handleEmail}
+                disabled={!emailState || !reportRows.length || sendingEmail || printingPdf}
+                title={!supplier ? 'Pilih satu supplier untuk mengirim email PRL' : undefined}
+                className="inline-flex items-center gap-2 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-semibold text-blue-800 hover:bg-blue-100 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {sendingEmail ? <Loader2 size={14} className="animate-spin" /> : <Mail size={14} />}
+                {sendingEmail ? 'Mengirim…' : emailState?.status === 'revision' ? 'Email Revisi' : 'Email'}
+              </button>
+            )}
           </div>
         </div>
+
+        {emailState?.status === 'revision' && (
+          <div role="status" className="mt-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+            Forecast berubah sejak email terakhir. {reportRows.length ? 'Klik Email Revisi untuk mengirim tautan PDF terbaru.' : 'Forecast kini kosong. Periksa periode ini sebelum menghubungi supplier.'}
+          </div>
+        )}
+        {emailState?.sentAt && (
+          <div className="mt-2 text-xs text-slate-500">
+            Email terakhir {new Date(emailState.sentAt).toLocaleString('id-ID')} · {emailState.sentTo}
+          </div>
+        )}
 
         <div className="mt-4 grid grid-cols-1 gap-3 lg:grid-cols-3">
           <label className="flex items-center gap-3 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2">
@@ -758,7 +785,6 @@ const TabPrlToSupplier = ({
                 <div className="space-y-0.5">
                   <div><span className="font-semibold">Working Days:</span> {formatNumber(report?.workingDays || 0, 0)} HK</div>
                   <div><span className="font-semibold">Month Focus:</span> {report?.monthLabel || focusMonthLabel}</div>
-                  <div><span className="font-semibold">Document No:</span> {report?.documentNumber || '-'}</div>
                 </div>
                 <div className="text-right">
                   <div>PRINT DATE : {report?.printDate || new Date().toLocaleDateString('id-ID')}</div>
@@ -803,7 +829,7 @@ const TabPrlToSupplier = ({
                       <th rowSpan={2} className="border border-slate-300 px-1 py-1 text-center whitespace-nowrap">N+1<br />{monthSlots[2]?.monthLabel || '-'}<br />({formatNumber(monthSlots[2]?.workingDays || 0, 0)} HK)</th>
                       <th rowSpan={2} className="border border-slate-300 px-1 py-1 text-center whitespace-nowrap">N+2<br />{monthSlots[3]?.monthLabel || '-'}<br />({formatNumber(monthSlots[3]?.workingDays || 0, 0)} HK)</th>
                       <th rowSpan={2} className="border border-slate-300 px-1 py-1 text-center whitespace-nowrap">N+3<br />{monthSlots[4]?.monthLabel || '-'}<br />({formatNumber(monthSlots[4]?.workingDays || 0, 0)} HK)</th>
-                      <th rowSpan={2} className="border border-slate-300 px-1 py-1 text-center whitespace-nowrap">Fluctuation</th>
+                      <th rowSpan={2} className="border border-slate-300 px-1 py-1 text-center whitespace-nowrap">Fluctuation<br />(N-1 =&gt; N)</th>
                     </tr>
                     <tr className="bg-slate-100">
                       <th className="border border-slate-300 px-1 py-1 text-center whitespace-nowrap">N-1</th>
@@ -815,7 +841,9 @@ const TabPrlToSupplier = ({
                     </tr>
                   </thead>
                   <tbody>
-                    {paginatedMeta.rows.map((row, index) => (
+                    {paginatedMeta.rows.map((row, index) => {
+                      const { label, color } = getPrlFluctuation(row.months?.nMinus1, row.months?.n);
+                      return (
                       <tr key={`${row.itemCode || row.partNo || index}`} className="odd:bg-white even:bg-slate-50">
                         <td className="border border-slate-200 px-1 py-1 text-center whitespace-nowrap">{paginatedMeta.startIndex + index}</td>
                         <td className="border border-slate-200 px-1 py-1 text-left align-top whitespace-normal break-words">
@@ -824,27 +852,33 @@ const TabPrlToSupplier = ({
                             Model: {resolveModelLabel(row.model)} | Uniq: {row.itemCode || '-'}
                           </div>
                           <div className="text-[10px] leading-tight text-slate-500">{row.description || '-'}</div>
+                          {supplier && Number.isFinite(row.supplierSharePercent) && (
+                            <div className="mt-1 text-[10px] font-medium leading-tight text-slate-600">
+                              Porsi {row.supplierSharePercent.toLocaleString('id-ID')}% · Total N {formatPrlAmount(row.fullDemandMonths?.n)} {row.uom}
+                            </div>
+                          )}
                         </td>
                         <td className="border border-slate-200 px-1 py-1 text-center whitespace-nowrap">{resolveModelLabel(row.model)}</td>
                         <td className="border border-slate-200 px-1 py-1 text-right whitespace-nowrap">{formatNumber(row.snp, 0)}</td>
-                        <td className="border border-slate-200 px-1 py-1 text-right whitespace-nowrap">{formatNumber(row.qtyDayMinusOne, 0)}</td>
-                        <td className="border border-slate-200 px-1 py-1 text-right whitespace-nowrap">{formatNumber(row.qtyDayCurrent, 0)}</td>
+                        <td className="border border-slate-200 px-1 py-1 text-right whitespace-nowrap">{formatPrlAmount(row.qtyDayMinusOne)}</td>
+                        <td className="border border-slate-200 px-1 py-1 text-right whitespace-nowrap">{formatPrlAmount(row.qtyDayCurrent)}</td>
                         <td className="border border-slate-200 px-1 py-1 text-center whitespace-nowrap">{row.uom || '-'}</td>
                         <td className="border border-slate-200 px-1 py-1 text-center whitespace-nowrap">{row.typePack || '-'}</td>
-                        <td className="border border-slate-200 px-1 py-1 text-right whitespace-nowrap">{formatNumber(row.weekI, 0)}</td>
-                        <td className="border border-slate-200 px-1 py-1 text-right whitespace-nowrap">{formatNumber(row.weekII, 0)}</td>
-                        <td className="border border-slate-200 px-1 py-1 text-right whitespace-nowrap">{formatNumber(row.weekIII, 0)}</td>
-                        <td className="border border-slate-200 px-1 py-1 text-right whitespace-nowrap">{formatNumber(row.weekIV, 0)}</td>
-                        <td className="border border-slate-200 px-1 py-1 text-right whitespace-nowrap">{formatNumber(row.months?.nMinus1, 0)}</td>
-                        <td className="border border-slate-200 px-1 py-1 text-right whitespace-nowrap">{formatNumber(row.months?.n, 0)}</td>
-                        <td className="border border-slate-200 px-1 py-1 text-right whitespace-nowrap">{formatNumber(row.months?.nPlus1, 0)}</td>
-                        <td className="border border-slate-200 px-1 py-1 text-right whitespace-nowrap">{formatNumber(row.months?.nPlus2, 0)}</td>
-                        <td className="border border-slate-200 px-1 py-1 text-right whitespace-nowrap">{formatNumber(row.months?.nPlus3, 0)}</td>
-                        <td className="border border-slate-200 px-1 py-1 text-center whitespace-nowrap">
-                          {row.fluctuation === null || row.fluctuation === undefined ? '-' : `${formatNumber(row.fluctuation, 0)}%`}
+                        <td className="border border-slate-200 px-1 py-1 text-right whitespace-nowrap">{formatPrlAmount(row.weekI)}</td>
+                        <td className="border border-slate-200 px-1 py-1 text-right whitespace-nowrap">{formatPrlAmount(row.weekII)}</td>
+                        <td className="border border-slate-200 px-1 py-1 text-right whitespace-nowrap">{formatPrlAmount(row.weekIII)}</td>
+                        <td className="border border-slate-200 px-1 py-1 text-right whitespace-nowrap">{formatPrlAmount(row.weekIV)}</td>
+                        <td className="border border-slate-200 px-1 py-1 text-right whitespace-nowrap">{formatPrlAmount(row.months?.nMinus1)}</td>
+                        <td className="border border-slate-200 px-1 py-1 text-right whitespace-nowrap">{formatPrlAmount(row.months?.n)}</td>
+                        <td className="border border-slate-200 px-1 py-1 text-right whitespace-nowrap">{formatPrlAmount(row.months?.nPlus1)}</td>
+                        <td className="border border-slate-200 px-1 py-1 text-right whitespace-nowrap">{formatPrlAmount(row.months?.nPlus2)}</td>
+                        <td className="border border-slate-200 px-1 py-1 text-right whitespace-nowrap">{formatPrlAmount(row.months?.nPlus3)}</td>
+                        <td className="border border-slate-200 px-1 py-1 text-center font-bold whitespace-pre-line" style={{ color: `rgb(${color.join(', ')})` }}>
+                          {label.replace(' ', '\n')}
                         </td>
                       </tr>
-                    ))}
+                      );
+                    })}
                   </tbody>
                 </table>
                 <div className="pagination-component mt-3 flex flex-col gap-3 text-[11px] text-slate-600 lg:flex-row lg:items-center lg:justify-between">

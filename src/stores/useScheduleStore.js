@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, useCallback } from 'react';
+import { resolvePoLineDeliveryState } from '../utils/poLineStatus.js';
 
 const DEFAULT_PLAN = {
   poNumber: '',
@@ -118,6 +119,9 @@ export const useScheduleStore = ({
   const scheduleUpdateTimers = useRef(new Map());
   const [selectedScheduleIds, setSelectedScheduleIds] = useState([]);
   const [showForm, setShowForm] = useState(false);
+  const [scheduleSaveResult, setScheduleSaveResult] = useState(null);
+  const [scheduleSaving, setScheduleSaving] = useState(false);
+  const scheduleSavingRef = useRef(false);
   const [isEditing, setIsEditing] = useState(false);
   const [editingId, setEditingId] = useState(null);
   const [inputMode, setInputMode] = useState('single');
@@ -212,7 +216,7 @@ export const useScheduleStore = ({
     return params.toString();
   };
 
-  const refreshSchedules = async ({ page = schedulePage, perPage = schedulePerPage, silent = false } = {}) => {
+  const refreshSchedules = async ({ page = schedulePage, perPage = schedulePerPage, silent = false, suppressErrorToast = false } = {}) => {
     if (!silent) setScheduleLoading(true);
     const current = scheduleFetchRef.current;
     if (current?.abort) current.abort.abort();
@@ -220,7 +224,7 @@ export const useScheduleStore = ({
     scheduleFetchRef.current = { abort: controller };
     try {
       const query = buildScheduleQuery(page, perPage);
-      const data = await apiFetch(`/api/schedules?${query}`, { signal: controller.signal });
+      const data = await apiFetch(`/api/schedules?${query}`, { signal: controller.signal, suppressErrorToast });
       const rows = Array.isArray(data) ? data : (data?.rows || []);
       const total = Number(data?.total ?? rows.length ?? 0);
       const totalPages = Math.max(1, Math.ceil(total / (perPage || 1)));
@@ -236,12 +240,13 @@ export const useScheduleStore = ({
       console.error('Gagal memuat data jadwal (pagination):', error);
       if (String(error).includes('unauthorized') || String(error).includes('401')) {
         if (onLogout) onLogout();
-        return;
+        return false;
       }
       setFilteredSchedules([]);
       setScheduleTotal(0);
       setScheduleTotalPages(1);
-      if (showToastMessage) showToastMessage('Gagal memuat data jadwal dari API.');
+      if (!suppressErrorToast && showToastMessage) showToastMessage('Gagal memuat data jadwal dari API.');
+      return false;
     } finally {
       if (!silent) setScheduleLoading(false);
     }
@@ -476,63 +481,20 @@ export const useScheduleStore = ({
     return { raw, normalized: Math.floor(raw / nsp) * nsp, nsp };
   };
 
-  const handleCreateScheduleError = async (error, label) => {
+  const handleCreateScheduleError = (error, label) => {
     const message = getScheduleDuplicateMessageFromError(error)
       || error?.message
       || 'Gagal menyimpan data ke database.';
     if (!/melebihi sisa po|duplikat|tidak ditemukan|wajib diisi/i.test(message)) {
       console.error(label, error);
     }
-    await refreshSchedules({ page: schedulePage, perPage: schedulePerPage, silent: true });
-    alert(message);
-  };
-
-  const parseScheduleQtyConflict = (message) => {
-    const text = String(message || '');
-    const rowMatch = text.match(/Baris\s+(\d+)/i);
-    const remainingMatch = text.match(/Sisa tersedia:\s*([0-9.,]+)/i);
-    if (!rowMatch || !remainingMatch) return null;
-    const requestedMatch = text.match(/Qty diminta:\s*([0-9.,]+)/i);
-    const rowNumber = Number(rowMatch[1]);
-    const requestQty = Number(String(requestedMatch?.[1] || '').replace(/,/g, ''));
-    const remaining = Number(String(remainingMatch[1] || '').replace(/,/g, ''));
-    if (!Number.isFinite(rowNumber) || rowNumber <= 0) return null;
-    if (!Number.isFinite(remaining) || remaining < 0) return null;
-    return {
-      rowIndex: rowNumber - 1,
-      requestQty: Number.isFinite(requestQty) ? requestQty : null,
-      remaining,
-    };
-  };
-
-  const retryCreateSchedulesWithQtyClamp = async (createFn, rows) => {
-    let workingRows = Array.isArray(rows) ? rows.map((row) => ({ ...row })) : [];
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      try {
-        const created = await createFn(workingRows);
-        return { created, adjusted: attempt > 0 };
-      } catch (error) {
-        const conflict = parseScheduleQtyConflict(error?.message);
-        if (!conflict) throw error;
-        const currentRow = workingRows[conflict.rowIndex];
-        if (!currentRow) throw error;
-        const currentQty = Number(currentRow.requestQty || 0);
-        if (!Number.isFinite(conflict.remaining) || conflict.remaining < 0) throw error;
-        if (currentQty <= conflict.remaining) throw error;
-        const nextRows = workingRows
-          .map((row, index) => (
-            index === conflict.rowIndex
-              ? { ...row, requestQty: conflict.remaining }
-              : row
-          ))
-          .filter((row) => Number(row.requestQty || 0) > 0);
-        if (nextRows.length === workingRows.length && Number(conflict.remaining) === currentQty) {
-          throw error;
-        }
-        workingRows = nextRows;
-      }
-    }
-    throw new Error('Gagal membuat jadwal setelah penyesuaian qty.');
+    setScheduleSaveResult({
+      tone: 'error',
+      title: error?.status >= 400 && error?.status < 500 && error?.status !== 408
+        ? `Jadwal PO ${newPlan.poNumber} gagal disimpan.`
+        : `Penyimpanan jadwal PO ${newPlan.poNumber || '-'} belum dikonfirmasi.`,
+      notes: [message],
+    });
   };
 
   const formatQtyLabel = (value) => {
@@ -552,28 +514,48 @@ export const useScheduleStore = ({
     return String(Math.round(numeric));
   };
 
-  const buildSplitScheduleSuccessMessage = ({ poNumber = '', itemCode = '', createdItems = [], sourceCount = 1 }) => {
-    const rows = Array.isArray(createdItems) ? createdItems : [];
-    const count = rows.length;
-    const normalizedPoNumber = String(poNumber || '').trim() || '-';
-    const normalizedItemCode = String(itemCode || '').trim();
-    if (count <= 0) {
-      return 'Jadwal berhasil disimpan.';
+  const showCreatedSchedules = async (createdItems, notes = []) => {
+    if (!Array.isArray(createdItems) || !createdItems.length || createdItems.some((row) => !row?.id)) {
+      throw new Error('Server tidak mengembalikan ID jadwal. Periksa daftar berdasarkan No. PO sebelum mencoba lagi.');
     }
-    if (count === 1) {
-      return `Berhasil membuat 1 jadwal untuk PO ${normalizedPoNumber}.`;
+    setSchedules((previous) => [...previous, ...createdItems]);
+    const refreshed = await refreshSchedules({ silent: true, suppressErrorToast: true });
+    setScheduleSaveResult({
+      tone: notes.length || refreshed === false ? 'warning' : 'success',
+      title: `${createdItems.length} jadwal tersimpan untuk PO ${newPlan.poNumber}.`,
+      rows: createdItems,
+      notes: [
+        ...notes,
+        ...(refreshed === false ? ['Daftar gagal dimuat ulang. Jadwal di bawah sudah dikonfirmasi oleh server.'] : []),
+        'Jika jadwal belum terlihat di daftar, cocokkan filter No. PO, tanggal, supplier, dan status Pending.',
+      ],
+    });
+  };
+
+  const describeScheduleQtyChange = ({ itemCode, requestDate, requestedQty, savedQty }) => {
+    const context = `${itemCode} (${formatDateID(requestDate)})`;
+    const formatter = new Intl.NumberFormat('id-ID', { maximumFractionDigits: 3 });
+    const requested = formatter.format(requestedQty);
+    const saved = formatter.format(savedQty);
+    return Number(savedQty) === 0
+      ? `${context} dilewati karena sisa PO sudah habis. Qty diminta ${requested}.`
+      : `Qty ${context} disesuaikan dari ${requested} menjadi ${saved}.`;
+  };
+
+  const saveBulkPlan = async (rows, notes = []) => {
+    const result = await createSchedulesBulk(rows, { includeOutcome: true, suppressErrorToast: true });
+    const created = Array.isArray(result) ? result : result?.created;
+    const changes = result?.changes?.map(describeScheduleQtyChange) || [];
+    if (created?.length === 0) {
+      setScheduleSaveResult({
+        tone: 'error',
+        title: `Tidak ada jadwal tersimpan untuk PO ${newPlan.poNumber}.`,
+        notes: [...notes, ...changes, ...(changes.length ? [] : ['Server tidak membuat baris jadwal. Periksa sisa PO sebelum mencoba lagi.'])],
+      });
+      return;
     }
-    const totalQty = rows.reduce((sum, row) => sum + Number(row?.requestQty || 0), 0);
-    const qtyBreakdown = rows
-      .map((row, index) => {
-        const qty = formatQtyLabel(row?.requestQty);
-        const dateLabel = row?.requestDate ? formatDateID(row.requestDate) : '-';
-        return `${index + 1}) ${qty} (${dateLabel})`;
-      })
-      .join(', ');
-    const itemLabel = normalizedItemCode ? ` untuk item ${normalizedItemCode}` : '';
-    const sourceLabel = sourceCount > 1 ? ` dari ${sourceCount} item` : '';
-    return `PO ${normalizedPoNumber} otomatis dipecah menjadi ${count} jadwal${itemLabel}${sourceLabel}. Total qty ${formatQtyLabel(totalQty)}. Pembagian: ${qtyBreakdown}.`;
+    await showCreatedSchedules(created, [...notes, ...changes]);
+    setShowForm(false);
   };
 
   const resolvePoLineIdValue = (line) => {
@@ -607,6 +589,10 @@ export const useScheduleStore = ({
 
   const getPoLineRemainingAfterSchedule = useCallback((line) => {
     if (!line) return null;
+    const deliveryState = resolvePoLineDeliveryState(line);
+    if (['closed', 'close-over', 'close-under'].includes(deliveryState.key)) {
+      return 0;
+    }
     const serverRemaining = Number(
       line?.remaining_after_schedule
       ?? line?.remainingAfterSchedule
@@ -673,6 +659,10 @@ export const useScheduleStore = ({
   const getDisplayOrderQty = (row) => formatDisplayQty(row?.requestQty, row?.itemUnit || row?.item_unit);
 
   const getTotalOrderQty = (row) => {
+    const poLineQtyOrder = row?.poLineQtyOrder;
+    if (poLineQtyOrder !== null && poLineQtyOrder !== undefined && Number.isFinite(Number(poLineQtyOrder))) {
+      return Number(poLineQtyOrder);
+    }
     const totals = scheduleTotalsByKey.get(getScheduleKey(row));
     if (!totals) return null;
     return Number.isFinite(totals.totalOrder) ? totals.totalOrder : null;
@@ -1015,27 +1005,41 @@ export const useScheduleStore = ({
   };
 
   const handleAddPlan = async (e) => {
-    if (!canEditSchedules) { alert("Anda tidak memiliki akses edit."); return; }
     e.preventDefault();
+    if (scheduleSavingRef.current) return;
+    scheduleSavingRef.current = true;
+    setScheduleSaving(true);
+    setScheduleSaveResult(null);
+    try {
+      await savePlan();
+    } catch (error) {
+      handleCreateScheduleError(error, 'Create Schedule Error:');
+    } finally {
+      scheduleSavingRef.current = false;
+      setScheduleSaving(false);
+    }
+  };
+
+  const savePlan = async () => {
+    if (!canEditSchedules) throw new Error('Anda tidak memiliki akses edit.');
     if (!schedulesLoaded) {
       await ensureSchedulesLoaded();
     }
     const canUseLooseQtyAccess = ['admin', 'ppic'].includes(String(user?.role || '').trim().toLowerCase());
     const selectedLines = Array.isArray(newPlan.selectedLines) ? newPlan.selectedLines.filter((line) => line && line.item) : [];
     const hasMultiLines = selectedLines.length > 1;
-    if (!newPlan.poNumber || !newPlan.supplier || !newPlan.requestDate || (!hasMultiLines && (!newPlan.item || !newPlan.requestQty))) { alert("Mohon lengkapi data!"); return; }
+    if (!newPlan.poNumber || !newPlan.supplier || !newPlan.requestDate || (!hasMultiLines && (!newPlan.item || !(Number(newPlan.requestQty) > 0)))) {
+      throw new Error('Lengkapi No. PO, supplier, item, tanggal jadwal, dan qty lebih dari 0.');
+    }
     const allowLooseQty = !hasMultiLines && canUseLooseQtyAccess && Boolean(newPlan.allowLooseQty);
     const selectedLineNsp = Number(selectedLines[0]?.packQty || 0);
     const qtyInfo = normalizeQtyWithNsp(newPlan.requestQty, newPlan.item, selectedLineNsp);
     const normalizedRequestQty = allowLooseQty ? qtyInfo.raw : qtyInfo.normalized;
-    if (!allowLooseQty && qtyInfo.nsp > 0 && qtyInfo.normalized !== qtyInfo.raw && showToastMessage) {
-      showToastMessage(`Qty dibulatkan ke kelipatan NSP ${qtyInfo.nsp}: ${qtyInfo.raw} -> ${qtyInfo.normalized}.`);
-    }
     const dailyInfo = normalizeQtyWithNsp(newPlan.dailyQty, newPlan.item);
     const normalizedDailyQty = allowLooseQty ? dailyInfo.raw : dailyInfo.normalized;
-    if (!allowLooseQty && dailyInfo.nsp > 0 && dailyInfo.raw > 0 && dailyInfo.normalized !== dailyInfo.raw && showToastMessage) {
-      showToastMessage(`Kapasitas harian dibulatkan ke kelipatan NSP ${dailyInfo.nsp}: ${dailyInfo.raw} → ${dailyInfo.normalized}.`);
-    }
+    const dailyQtyNotes = dailyInfo.raw > 0 && normalizedDailyQty !== dailyInfo.raw
+      ? [`Kapasitas kirim harian disesuaikan dari ${dailyInfo.raw} menjadi ${normalizedDailyQty} supaya sesuai kelipatan pack.`]
+      : [];
     if (isEditing) {
       try {
         const existing = schedules.find(item => item.id === editingId);
@@ -1089,7 +1093,7 @@ export const useScheduleStore = ({
         if (inputMode === 'bulk') {
           const dailyCap = normalizedDailyQty;
           const cycle = parseInt(newPlan.cycleDays, 10) || 1;
-          if (!dailyCap || dailyCap <= 0) { alert("Kapasitas kirim tidak valid!"); return; }
+          if (!dailyCap || dailyCap <= 0) throw new Error('Kapasitas kirim harian harus lebih dari 0.');
           selectedLines.forEach((line) => {
             const lineQtyRaw = Number(line.qty ?? line.requestQty ?? 0);
             const qtyInfoLine = normalizeQtyDownWithNsp(lineQtyRaw, line.item, line.packQty);
@@ -1160,48 +1164,26 @@ export const useScheduleStore = ({
             return false;
           });
         }
-        if (adjustedLines.length > 0 && showToastMessage) {
-          showToastMessage(`${adjustedLines.length} item disesuaikan ke kelipatan pack agar tidak melebihi sisa PO.`);
-        }
-        if (skippedLines.length > 0 && showToastMessage) {
-          showToastMessage(`${skippedLines.length} item dilewati karena sisa PO lebih kecil dari kelipatan pack.`, '', null, 'error');
-        }
+        const skippedNote = skippedLines.length
+          ? `Item ${skippedLines.join(', ')} dilewati karena sisa PO kurang dari satu pack atau sudah habis.`
+          : '';
         if (payloadLines.length === 0) {
-          alert("Tidak ada item valid untuk dijadwalkan.");
-          return;
+          throw new Error(skippedNote || 'Tidak ada item dengan qty valid untuk dijadwalkan.');
         }
         const duplicateConflicts = findScheduleDuplicateConflicts(payloadLines);
         if (duplicateConflicts.length > 0) {
-          alert(buildScheduleDuplicateMessage(duplicateConflicts));
-          return;
+          throw new Error(buildScheduleDuplicateMessage(duplicateConflicts));
         }
-        try {
-          const { created: createdItems, adjusted } = await retryCreateSchedulesWithQtyClamp(createSchedulesBulk, payloadLines);
-          setSchedules([...schedules, ...createdItems]);
-          await refreshSchedules({ page: schedulePage, perPage: schedulePerPage, silent: true });
-          const message = buildSplitScheduleSuccessMessage({
-            poNumber: newPlan.poNumber,
-            itemCode: selectedLines.length === 1 ? selectedLines[0]?.item : '',
-            createdItems,
-            sourceCount: selectedLines.length,
-          });
-          if (showToastMessage) {
-            showToastMessage(message, '', null, 'success');
-            if (adjusted) {
-              showToastMessage('Qty jadwal disesuaikan otomatis ke sisa PO yang tersedia.', '', null, 'info');
-            }
-          } else {
-            alert(message);
-          }
-        } catch (error) {
-          await handleCreateScheduleError(error, "Create Multi Error:");
-          return;
-        }
+        await saveBulkPlan(payloadLines, [
+          skippedNote,
+          adjustedLines.length ? `Qty item ${adjustedLines.join(', ')} disesuaikan ke kelipatan pack.` : '',
+          ...(inputMode === 'bulk' ? dailyQtyNotes : []),
+        ].filter(Boolean));
       } else if (inputMode === 'bulk') {
         const totalQty = normalizedRequestQty;
         const dailyCap = normalizedDailyQty;
         const cycle = parseInt(newPlan.cycleDays, 10) || 1;
-        if (!dailyCap || dailyCap <= 0) { alert("Kapasitas kirim tidak valid!"); return; }
+        if (!dailyCap || dailyCap <= 0) throw new Error('Kapasitas kirim harian harus lebih dari 0.');
         const newItems = [];
         let remaining = totalQty;
         let currentDate = new Date(newPlan.requestDate);
@@ -1235,30 +1217,14 @@ export const useScheduleStore = ({
         }
         const duplicateConflicts = findScheduleDuplicateConflicts(newItems);
         if (duplicateConflicts.length > 0) {
-          alert(buildScheduleDuplicateMessage(duplicateConflicts));
-          return;
+          throw new Error(buildScheduleDuplicateMessage(duplicateConflicts));
         }
-        try {
-          const { created: createdItems, adjusted } = await retryCreateSchedulesWithQtyClamp(createSchedulesBulk, newItems);
-          setSchedules([...schedules, ...createdItems]);
-          await refreshSchedules({ page: schedulePage, perPage: schedulePerPage, silent: true });
-          const message = buildSplitScheduleSuccessMessage({
-            poNumber: newPlan.poNumber,
-            itemCode: newPlan.item,
-            createdItems,
-          });
-          if (showToastMessage) {
-            showToastMessage(message, '', null, 'success');
-            if (adjusted) {
-              showToastMessage('Qty jadwal disesuaikan otomatis ke sisa PO yang tersedia.', '', null, 'info');
-            }
-          } else {
-            alert(message);
-          }
-        } catch (error) {
-          await handleCreateScheduleError(error, "Create Bulk Error:");
-          return;
-        }
+        await saveBulkPlan(newItems, [
+          ...dailyQtyNotes,
+          ...(normalizedRequestQty !== qtyInfo.raw
+            ? [`Total qty disesuaikan dari ${qtyInfo.raw} menjadi ${normalizedRequestQty} supaya sesuai kelipatan pack.`]
+            : []),
+        ]);
       } else {
         const candidate = {
           ...newPlan,
@@ -1274,35 +1240,17 @@ export const useScheduleStore = ({
           isSplitResult: false,
           actualLocked: false,
         };
-        try {
-          const duplicateSchedule = findDuplicateSchedule(candidate);
-          if (duplicateSchedule) {
-            alert(buildScheduleDuplicateMessage([{ existing: duplicateSchedule, incoming: candidate }]));
-            return;
-          }
-          const createdItem = await createSchedule(candidate);
-          setSchedules([...schedules, createdItem]);
-          await refreshSchedules({ page: schedulePage, perPage: schedulePerPage, silent: true });
-        } catch (error) {
-          const conflict = parseScheduleQtyConflict(error?.message);
-          if (conflict && Number.isFinite(conflict.remaining) && conflict.remaining > 0) {
-            try {
-              const createdItem = await createSchedule({ ...candidate, requestQty: conflict.remaining });
-              setSchedules([...schedules, createdItem]);
-              await refreshSchedules({ page: schedulePage, perPage: schedulePerPage, silent: true });
-              if (showToastMessage) {
-                showToastMessage('Qty jadwal disesuaikan otomatis ke sisa PO yang tersedia.', '', null, 'info');
-              }
-            } catch (retryError) {
-              await handleCreateScheduleError(retryError, "Create Error Retry:");
-            }
-            return;
-          }
-          await handleCreateScheduleError(error, "Create Error:");
-          return;
+        const duplicateSchedule = findDuplicateSchedule(candidate);
+        if (duplicateSchedule) {
+          throw new Error(buildScheduleDuplicateMessage([{ existing: duplicateSchedule, incoming: candidate }]));
         }
+        const created = await createSchedule(candidate, { suppressErrorToast: true });
+        const notes = created?.id && Number(created.requestQty) !== qtyInfo.raw
+          ? [describeScheduleQtyChange({ ...created, requestedQty: qtyInfo.raw, savedQty: created.requestQty })]
+          : [];
+        await showCreatedSchedules([created], notes);
+        setShowForm(false);
       }
-      setShowForm(false);
     }
   };
 
@@ -1347,7 +1295,7 @@ export const useScheduleStore = ({
       await refreshSchedules({ page: schedulePage, perPage: schedulePerPage, silent: true });
     } catch (error) {
       console.error("Delete Error:", error);
-      alert("Gagal menghapus data di database.");
+      alert(error?.message || "Gagal menghapus data di database.");
     }
   };
 
@@ -1966,8 +1914,8 @@ export const useScheduleStore = ({
         }),
       });
       const successMessage = result?.to
-        ? `PDF schedule berhasil dikirim ke ${result.to}.`
-        : 'PDF schedule berhasil dikirim.';
+        ? `Tautan PDF schedule berhasil dikirim ke ${result.to}.`
+        : 'Tautan PDF schedule berhasil dikirim.';
       if (showToastMessage) {
         showToastMessage(successMessage, '', null, 'success');
       } else {
@@ -1991,7 +1939,7 @@ export const useScheduleStore = ({
       setSchedules((prev) => prev.map(applyEmailPatch));
       setFilteredSchedules((prev) => prev.map(applyEmailPatch));
     } catch (error) {
-      alert(`Gagal mengirim PDF schedule: ${error.message || 'Unknown error'}`);
+      alert(`Gagal mengirim tautan PDF schedule: ${error.message || 'Unknown error'}`);
     }
   };
 
@@ -2148,6 +2096,7 @@ export const useScheduleStore = ({
       try {
         const result = await apiFetch('/api/schedules/send-full-pdf-email', {
           method: 'POST',
+          timeoutMs: 60000,
           body: JSON.stringify({
             supplier,
             scheduleIds: groupRows.map((row) => row.id).filter(Boolean),
@@ -2189,15 +2138,18 @@ export const useScheduleStore = ({
         setSchedules((prev) => prev.map(applyEmailPatch));
         setFilteredSchedules((prev) => prev.map(applyEmailPatch));
       } catch (error) {
+        const unconfirmed = error.code === 'API_TIMEOUT' || error.response?.smtpStatus === 'unknown';
         reportRows.push({
           supplier,
           supplierLabel,
-          status: 'failed',
-          to: '',
+          status: unconfirmed ? 'unknown' : 'failed',
+          to: error.response?.to || '',
           rows: groupRows.length,
           messageId: '',
-          error: error.message || 'Gagal mengirim email.',
-          recipients: [],
+          error: error.code === 'API_TIMEOUT'
+            ? 'Batas waktu respons API terlewati. Hasil pengiriman belum terkonfirmasi. Periksa riwayat sebelum mengirim ulang.'
+            : error.message || 'Gagal mengirim email.',
+          recipients: Array.isArray(error.response?.recipients) ? error.response.recipients : [],
         });
       }
     }
@@ -2210,14 +2162,19 @@ export const useScheduleStore = ({
       rows: reportRows,
     });
     const failed = reportRows.filter((row) => String(row.status || '').toLowerCase() === 'failed').length;
+    const unconfirmed = reportRows.filter((row) => row.status === 'unknown').length;
+    const issues = [
+      failed > 0 && `${failed} supplier gagal`,
+      unconfirmed > 0 && `${unconfirmed} supplier belum terkonfirmasi`,
+    ].filter(Boolean);
     if (showToastMessage) {
       showToastMessage(
-        failed > 0
-          ? `Full schedule selesai dengan ${failed} supplier gagal.`
-          : 'Full schedule berhasil dikirim.',
+        issues.length
+          ? `Full schedule selesai dengan ${issues.join(' dan ')}.`
+          : 'Tautan PDF full schedule berhasil dikirim.',
         '',
         null,
-        failed > 0 ? 'error' : 'success',
+        issues.length ? 'error' : 'success',
       );
     }
   };
@@ -2417,6 +2374,8 @@ export const useScheduleStore = ({
     getTimingFlag,
     getPrintStatusClass,
     handleAddPlan,
+    scheduleSaveResult,
+    scheduleSaving,
     handleCancelEdit,
     handleEdit,
     handleUpdateActual,

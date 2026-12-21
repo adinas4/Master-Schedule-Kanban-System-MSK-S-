@@ -20,6 +20,9 @@ import {
   formatModelCodes,
   joinModelCodes,
 } from './utils/modelUtils';
+import { formatMaterialSpecification } from './utils/materialSpecification';
+import { formatMasterLocationLabel } from './utils/masterLocation';
+import { buildPrlPdf } from './utils/prlPdf';
 import { QRCodeCanvas, QRCodeSVG } from 'qrcode.react';
 import { useScheduleStore } from './stores/useScheduleStore';
 import {
@@ -48,6 +51,8 @@ const TabSettings = React.lazy(() => import('./tabs/TabSettings'));
 const TabSupplierPortal = React.lazy(() => import('./tabs/TabSupplierPortal'));
 const TabAuditLogs = React.lazy(() => import('./tabs/TabAuditLogs'));
 const TabAndon = React.lazy(() => import('./tabs/TabAndon'));
+const TabLogistics = React.lazy(() => import('./tabs/TabLogisticsConcept'));
+const PublicTruckRequestPage = React.lazy(() => import('./public/PublicTruckRequestPage'));
 
 const NOTIFICATION_MODULE_OPTIONS = [
   { value: 'all', label: 'Semua Modul' },
@@ -65,6 +70,7 @@ const HELP_REPORT_LABELS = {
   rekap: 'Report Rekap Supplier/PO',
   scorecard: 'Rapor Kinerja Supplier',
   'stock-coverage': 'Stock Coverage',
+  'daily-stock-summary': 'Daily Stock Summary',
   'stock-by-customer': 'Stok per Customer',
   'slow-moving': 'Slow & Dead Stock',
   'item-summary': 'Laporan per Barang',
@@ -87,6 +93,7 @@ const REPORT_CATEGORY_BY_TAB = {
   scorecard: 'supplier',
   'supplier-shortage': 'supplier',
   'stock-coverage': 'inventory',
+  'daily-stock-summary': 'inventory',
   'stock-by-customer': 'inventory',
   'slow-moving': 'inventory',
   'item-summary': 'inventory',
@@ -145,6 +152,7 @@ const INVENTORY_TAB_PATHS = {
   stock: 'kartu-stok',
   lot: 'kartu-stok-lot',
   opname: 'stock-opname',
+  packing: 'packing',
 };
 
 const INVENTORY_PATH_TABS = {
@@ -155,6 +163,7 @@ const INVENTORY_PATH_TABS = {
   'kartu-stok-lot': 'lot',
   opname: 'opname',
   'stock-opname': 'opname',
+  packing: 'packing',
 };
 
 const normalizeAppPathSegment = (value) => String(value || '').trim().toLowerCase().replace(/_/g, '-');
@@ -168,6 +177,8 @@ const parseAppRouteFromLocation = () => {
   const first = normalizeAppPathSegment(firstRaw);
   const second = normalizeAppPathSegment(secondRaw);
   if (!first) return { mainTab: 'dashboard' };
+  if (first === 'preview' && second === 'logistics') return { mainTab: 'logistics' };
+  if (['logistics', 'logistic', 'logistik'].includes(first)) return { mainTab: 'logistics' };
   if (['dashboard', 'home'].includes(first)) return { mainTab: 'dashboard' };
   if (['inbound', 'inbound-schedule', 'monitoring'].includes(first)) return { mainTab: 'monitoring' };
   if (first === 'quality' || first === 'qc') {
@@ -226,6 +237,7 @@ const buildAppPathFromState = ({
 }) => {
   const tab = String(mainTab || 'dashboard');
   if (tab === 'dashboard') return '/dashboard';
+  if (tab === 'logistics') return '/logistics';
   if (tab === 'monitoring') return '/inbound';
   if (tab === 'quality') return `/quality/${QUALITY_TAB_PATHS[activeQualityHelpTab] || 'incoming-rn'}`;
   if (tab === 'inventory') return `/inventory/${INVENTORY_TAB_PATHS[activeInventoryHelpTab] || 'overview'}`;
@@ -495,6 +507,218 @@ const HELP_CONTENT = {
     links: [
       { label: 'Inbound Schedule', description: 'Cek jadwal pengiriman.', mainTab: 'monitoring' },
       { label: 'Report Rekap', description: 'Cek rekap supplier/PO.', mainTab: 'reports', reportTab: 'rekap' },
+    ],
+  },
+  logistics: {
+    title: 'Logistics',
+    subtitle: 'Rencanakan slot dock, armada, antrean gate, dan proses loading/unloading.',
+    sop: [
+      'Mulai dari Planner untuk meninjau kebutuhan muatan, armada, gudang, dan rencana operasional.',
+      'Pastikan cycle supplier, rit, jam delivery, dock, shift, break, dan armada sudah lengkap sebelum membuat jadwal.',
+      'Buat appointment pada slot yang tersedia; sistem memeriksa bentrok dock, armada, break, buffer, dan kapasitas.',
+      'Saat kendaraan datang, registrasikan di Gate lalu lanjutkan status secara berurutan sampai kendaraan keluar.',
+      'Gunakan Urgent atau Hold hanya dengan alasan yang jelas dan permission yang sesuai.',
+      'Pantau kapasitas, KPI, audit, dan Andon TV untuk memastikan operasi berjalan sesuai rencana.',
+    ],
+    links: [
+      { label: 'Planner', description: 'Susun rencana logistik awal.', mainTab: 'logistics', logisticsView: 'planner' },
+      { label: 'Jadwal', description: 'Atur appointment dan slot dock.', mainTab: 'logistics', logisticsView: 'schedule' },
+      { label: 'Gate', description: 'Registrasikan kendaraan yang tiba.', mainTab: 'logistics', logisticsView: 'gate' },
+      { label: 'Operasi', description: 'Jalankan antrean dan proses dock.', mainTab: 'logistics', logisticsView: 'operations' },
+    ],
+  },
+};
+
+const HELP_LOGISTICS_TAB_CONTENT = {
+  planner: {
+    title: 'Logistics - Planner',
+    subtitle: 'Susun kebutuhan muatan, armada, gudang, dan rencana kerja logistik.',
+    sop: [
+      'Pilih atau tambahkan muatan berdasarkan item yang akan dikirim atau diterima.',
+      'Pilih armada yang kapasitas dan statusnya sesuai kebutuhan muatan.',
+      'Tentukan gudang asal, gudang tujuan, prioritas, dan catatan operasional.',
+      'Klik Generate Rencana Logistik lalu review hasil sebelum membuat appointment di Jadwal.',
+      'Jika kapasitas tidak cukup, ubah armada atau pecah pengiriman; jangan memaksakan muatan melebihi kapasitas.',
+    ],
+    links: [
+      { label: 'Supplier', description: 'Validasi cycle, rit, dan jam delivery.', mainTab: 'logistics', logisticsView: 'supplier' },
+      { label: 'Trucking', description: 'Validasi armada dan driver.', mainTab: 'logistics', logisticsView: 'trucking' },
+      { label: 'Jadwal', description: 'Tempatkan rencana ke slot dock.', mainTab: 'logistics', logisticsView: 'schedule' },
+    ],
+  },
+  supplier: {
+    title: 'Logistics - Supplier',
+    subtitle: 'Baca cycle X-Y-Z, rit, dan jam delivery dari master supplier existing.',
+    sop: [
+      'Pilih supplier; akun supplier hanya dapat melihat supplier yang terhubung dengan session-nya.',
+      'Pastikan cycle dibaca sebagai X hari, Y pengiriman per hari, dan Z selang urutan slot.',
+      'Cocokkan jumlah rit dan jam delivery dengan delivery schedule pada master vendor.',
+      'Gunakan Simulator Cycle untuk menguji tanggal order, jam order, rit, dan perkiraan kedatangan.',
+      'Jika hasil tidak sesuai, koreksi master vendor; jangan membuat rumus cycle baru di appointment.',
+    ],
+    links: [
+      { label: 'Master Vendor', description: 'Periksa sumber cycle dan delivery schedule.', mainTab: 'masterref', masterRefTab: 'vendor' },
+      { label: 'Jadwal', description: 'Terapkan hasil cycle ke appointment.', mainTab: 'logistics', logisticsView: 'schedule' },
+    ],
+  },
+  trucking: {
+    title: 'Logistics - Trucking',
+    subtitle: 'Kelola armada supplier, kapasitas kendaraan, dan identitas driver.',
+    sop: [
+      'Untuk meminta data, pilih supplier pada panel Minta Data Armada, tentukan masa berlaku, lalu klik Buat Link Supplier.',
+      'Kirim link melalui Email, WhatsApp, atau Salin Link. Email memakai alamat pada Master Supplier dan konfigurasi SMTP yang sama dengan DN/Schedule.',
+      'Periksa status ACCEPTED/PARTIAL dan waktu kirim pada Riwayat Link. Link baru otomatis mencabut link aktif sebelumnya untuk supplier yang sama.',
+      'Supplier membuka link tanpa login; perusahaan otomatis mengikuti Master Supplier dan tidak dapat diganti.',
+      'Supplier mengisi nama PIC, nomor polisi, jenis kendaraan, kapasitas, nama driver, dan telepon lalu mengirim form.',
+      'Link dapat dipakai berulang untuk menambahkan lebih dari satu armada. Armada yang sudah dikirim tampil pada bagian riwayat di halaman supplier.',
+      'Untuk memperbaiki jawaban, supplier memilih Edit pada armada terkait, memperbarui data, lalu klik Simpan Revisi Armada.',
+      'Pastikan nomor polisi tidak duplikat dan status armada tersedia sebelum dijadwalkan.',
+      'Data baru masuk ke Master Armada; nomor polisi supplier yang sama akan diperbarui, sedangkan nomor polisi milik supplier lain ditolak.',
+      'Cabut link dari Riwayat Link bila permintaan sudah selesai atau link tidak boleh digunakan lagi.',
+    ],
+    links: [
+      { label: 'Planner', description: 'Pilih armada untuk rencana muatan.', mainTab: 'logistics', logisticsView: 'planner' },
+      { label: 'Jadwal', description: 'Pasangkan armada ke appointment.', mainTab: 'logistics', logisticsView: 'schedule' },
+      { label: 'Gate', description: 'Validasi kendaraan saat tiba.', mainTab: 'logistics', logisticsView: 'gate' },
+    ],
+  },
+  schedule: {
+    title: 'Logistics - Jadwal',
+    subtitle: 'Tetapkan pola jadwal master satu minggu dan kelola jadwal khusus per tanggal.',
+    sop: [
+      'Admin atau PPIC menetapkan jadwal master per hari dalam satu minggu; pola tersebut berulang pada minggu berikutnya.',
+      'Visual Capacity Board dibuka pada hari ini (WIB). Pilih nama hari untuk melihat pola rutin atau gunakan ikon printer untuk mencetak hari dan shift yang dipilih.',
+      'Lihat detail harian membuka popup Jadwal Dock Mingguan. Cetak / PDF di popup memakai minggu, dock, dan shift yang dipilih. Kedua cetakan memakai kop resmi pada A4 landscape.',
+      'Supplier melihat hari, jam, dock, rit, cycle, dan lead time di Portal Supplier → Jadwal Rutin Saya. Angka pertama cycle adalah lead time. Acuan order ditampilkan sebagai informasi.',
+      'Dalam hari yang sama, sistem menolak bentrok dock maupun armada. Slot pada hari berbeda boleh memakai jam yang sama.',
+      'Slot yang melintasi jam break tidak dapat dipilih dan akan ditolak kembali oleh server bila dikirim melalui API.',
+      'Master tidak berubah oleh transaksi harian. Gunakan Edit Master hanya saat pola tetap memang perlu diubah dan isi alasan perubahan.',
+      'Untuk Sabtu, Minggu, hari libur, atau permintaan insidental, gunakan Jadwal Khusus agar master tetap tidak berubah.',
+      'Pilih tanggal dan shift, lalu tinjau Visual Capacity Board sebelum menambah jadwal khusus.',
+      'Pilih dock, aktivitas loading/unloading, durasi, supplier, dan armada.',
+      'Pilih slot yang tersedia; hindari break, jadwal bentrok, buffer antarkendaraan, dan kapasitas penuh.',
+      'Isi cycle, rit, serta catatan muatan agar appointment dapat ditelusuri ke sumbernya.',
+      'Untuk bongkar reguler, buka Portal Supplier → Booking Dock Mingguan, pilih tanggal order dan rit, lalu konfirmasi hari dan jam yang tersedia.',
+      'Papan mingguan memakai cycle dan lead time dari Master Supplier. Slot ditutup saat break dan ketika kapasitas dock terisi.',
+      'Permintaan jadwal khusus supplier masuk sebagai Requested untuk ditinjau petugas.',
+      'Jangan menyimpan jadwal dari data simulasi; lengkapi master Dock dan Shift terlebih dahulu.',
+    ],
+    links: [
+      { label: 'Kapasitas', description: 'Atur dock, shift, break, dan kapasitas.', mainTab: 'logistics', logisticsView: 'capacity' },
+      { label: 'Gate', description: 'Registrasikan appointment saat kendaraan tiba.', mainTab: 'logistics', logisticsView: 'gate' },
+      { label: 'Urgent', description: 'Tangani prioritas atau hold dengan alasan.', mainTab: 'logistics', logisticsView: 'urgent' },
+    ],
+  },
+  gate: {
+    title: 'Logistics - Gate',
+    subtitle: 'Registrasikan kendaraan datang dan terbitkan nomor antrean.',
+    sop: [
+      'Cari appointment hari ini dan cocokkan nomor appointment serta supplier.',
+      'Isi nomor polisi aktual saat kendaraan datang. Nomor ini boleh berbeda dari armada rencana pada jadwal master.',
+      'Perbedaan kendaraan aktual tidak mengubah Master Armada maupun jadwal master.',
+      'Sistem memberi nomor antrean dan mengubah status kedatangan sesuai toleransi waktu.',
+      'Arahkan kendaraan ke area tunggu sampai dipanggil oleh petugas operasi.',
+      'Untuk kendaraan di luar jadwal, pilih Registrasi di Luar Jadwal. Isi supplier, dock tujuan, nomor polisi aktual, dan alasan. Gunakan Hold untuk menunggu atau Urgent untuk prioritas.',
+      'Setelah registrasi, panggil kendaraan dari antrean. Mulai proses saat dock tersedia. Gunakan Release di menu Urgent saat kendaraan Hold siap mengantre kembali.',
+    ],
+    links: [
+      { label: 'Jadwal', description: 'Periksa appointment sumber.', mainTab: 'logistics', logisticsView: 'schedule' },
+      { label: 'Operasi', description: 'Panggil antrean dan mulai proses dock.', mainTab: 'logistics', logisticsView: 'operations' },
+    ],
+  },
+  operations: {
+    title: 'Logistics - Operasi',
+    subtitle: 'Jalankan antrean kendaraan dan timer loading/unloading di dock.',
+    sop: [
+      'Panggil kendaraan sesuai nomor antrean dan prioritas yang berlaku.',
+      'Pastikan dock tersedia sebelum mengubah status menjadi In Progress.',
+      'Mulai proses saat kendaraan benar-benar berada di dock agar timer akurat.',
+      'Setelah aktivitas selesai, ubah status menjadi Completed lalu Exited saat kendaraan keluar area.',
+      'Pantau durasi maksimum; eskalasi proses yang over limit atau tertahan.',
+      'Jangan melompati urutan Arrived, Called, In Progress, Completed, dan Exited tanpa alasan serta hak akses.',
+    ],
+    links: [
+      { label: 'Gate', description: 'Periksa antrean kendaraan datang.', mainTab: 'logistics', logisticsView: 'gate' },
+      { label: 'Urgent', description: 'Kelola urgent, hold, dan release.', mainTab: 'logistics', logisticsView: 'urgent' },
+      { label: 'Andon TV', description: 'Pantau status operasi layar penuh.', mainTab: 'logistics', logisticsView: 'andon' },
+    ],
+  },
+  urgent: {
+    title: 'Logistics - Urgent & Override',
+    subtitle: 'Kelola prioritas, hold, release, dan penolakan dengan kontrol akses.',
+    sop: [
+      'Pilih appointment yang benar dan tinjau status serta dampaknya terhadap antrean.',
+      'Gunakan Urgent hanya untuk kebutuhan prioritas yang sudah mendapat persetujuan.',
+      'Gunakan Hold bila kendaraan, dokumen, material, dock, atau kondisi keselamatan belum siap.',
+      'Isi alasan yang spesifik; alasan wajib tersimpan pada audit trail.',
+      'Release hanya setelah penyebab hold selesai, dan Reject hanya untuk permintaan yang memang tidak dapat dipenuhi.',
+    ],
+    links: [
+      { label: 'Jadwal', description: 'Periksa appointment dan slot terkait.', mainTab: 'logistics', logisticsView: 'schedule' },
+      { label: 'Operasi', description: 'Lanjutkan antrean setelah release.', mainTab: 'logistics', logisticsView: 'operations' },
+      { label: 'Audit', description: 'Telusuri alasan dan pengguna yang melakukan perubahan.', mainTab: 'logistics', logisticsView: 'audit' },
+    ],
+  },
+  capacity: {
+    title: 'Logistics - Kapasitas',
+    subtitle: 'Kelola master dock, shift, break, durasi maksimum, dan kapasitas paralel.',
+    sop: [
+      'Buat dock dengan nomor, nama, jenis aktivitas, durasi maksimum, dan kapasitas yang benar.',
+      'Buat shift dengan jam mulai, jam selesai, dan periode break sesuai kondisi operasional.',
+      'Gunakan aktivitas Both hanya jika dock memang dapat melayani loading dan unloading.',
+      'Perubahan master hanya dilakukan oleh pengguna dengan permission Master Data.',
+      'Setelah perubahan, kembali ke Jadwal dan pastikan slot serta Capacity Board terbentuk dengan benar.',
+    ],
+    links: [
+      { label: 'Jadwal', description: 'Validasi hasil konfigurasi slot.', mainTab: 'logistics', logisticsView: 'schedule' },
+      { label: 'KPI', description: 'Pantau pemakaian dan utilisasi dock.', mainTab: 'logistics', logisticsView: 'kpi' },
+    ],
+  },
+  kpi: {
+    title: 'Logistics - KPI',
+    subtitle: 'Pantau ketepatan waktu, utilisasi dock, durasi proses, dan kinerja supplier.',
+    sop: [
+      'Pilih periode yang sesuai sebelum membaca angka kinerja.',
+      'Bandingkan jumlah terjadwal, datang, selesai, terlambat, urgent, dan over limit.',
+      'Tinjau utilisasi dock untuk menemukan slot kosong atau beban berlebih.',
+      'Gunakan kinerja supplier untuk menindaklanjuti keterlambatan dan ketidaksesuaian appointment.',
+      'Telusuri anomali ke Jadwal, Operasi, atau Audit sebelum mengambil keputusan.',
+    ],
+    links: [
+      { label: 'Jadwal', description: 'Periksa sumber appointment KPI.', mainTab: 'logistics', logisticsView: 'schedule' },
+      { label: 'Operasi', description: 'Periksa durasi dan status aktual.', mainTab: 'logistics', logisticsView: 'operations' },
+      { label: 'Audit', description: 'Telusuri perubahan yang memengaruhi KPI.', mainTab: 'logistics', logisticsView: 'audit' },
+    ],
+  },
+  audit: {
+    title: 'Logistics - Audit',
+    subtitle: 'Telusuri perubahan appointment, prioritas, master, gate, dan operasi.',
+    sop: [
+      'Gunakan pencarian dan periode untuk menemukan aktivitas Logistics yang relevan.',
+      'Cocokkan pengguna, waktu, aksi, entity, nilai sebelum, dan nilai sesudah.',
+      'Prioritaskan pemeriksaan perubahan Urgent, Hold, Reject, slot, dock, dan master kapasitas.',
+      'Bandingkan hasil audit dengan appointment serta status operasi sumber.',
+      'Audit hanya digunakan untuk penelusuran; koreksi dilakukan melalui submenu transaksi yang sesuai.',
+    ],
+    links: [
+      { label: 'Urgent', description: 'Periksa transaksi prioritas dan hold.', mainTab: 'logistics', logisticsView: 'urgent' },
+      { label: 'Jadwal', description: 'Periksa appointment yang berubah.', mainTab: 'logistics', logisticsView: 'schedule' },
+    ],
+  },
+  andon: {
+    title: 'Logistics - Andon TV',
+    subtitle: 'Pantau status dock, antrean, keterlambatan, urgent, dan over limit secara real time.',
+    sop: [
+      'Tampilkan Andon TV pada layar monitoring area gate atau loading/unloading.',
+      'Pantau waktu sekarang, ringkasan status, timeline dock, serta antrean aktif.',
+      'Respons segera terhadap indikator Late, Urgent, Hold, atau Over Limit.',
+      'Gunakan Gate atau Operasi untuk memperbarui transaksi; Andon hanya untuk monitoring.',
+      'Data diperbarui otomatis; jika tidak berubah, periksa koneksi API lalu gunakan Refresh pada menu Logistics.',
+    ],
+    links: [
+      { label: 'Gate', description: 'Perbarui kedatangan kendaraan.', mainTab: 'logistics', logisticsView: 'gate' },
+      { label: 'Operasi', description: 'Perbarui antrean dan status dock.', mainTab: 'logistics', logisticsView: 'operations' },
+      { label: 'Urgent', description: 'Tangani alert prioritas atau hold.', mainTab: 'logistics', logisticsView: 'urgent' },
     ],
   },
 };
@@ -807,7 +1031,6 @@ if (typeof window !== 'undefined') {
 const API_TIMEOUT_MS = 20000;
 const API_HEALTH_INTERVAL_MS = 15000;
 const AUTO_LOGOUT_IDLE_MS = 15 * 60 * 1000;
-const DEFAULT_RESET_PASSWORD = '123456';
 const PUBLIC_APP_URL = String(import.meta.env.VITE_PUBLIC_APP_URL || '').trim().replace(/\/+$/, '');
 const ADMIN_WHATSAPP_NUMBER = String(import.meta.env.VITE_ADMIN_WHATSAPP_NUMBER || '').replace(/[^\d]/g, '');
 const ADMIN_WHATSAPP_MESSAGE = encodeURIComponent('Halo Admin/IT, saya lupa password. Mohon bantu reset password akun saya. Terima kasih.');
@@ -939,7 +1162,8 @@ const apiRequest = async (path, options = {}, token) => {
     return response.text();
   } catch (error) {
     if (error?.name === 'AbortError') {
-      throw new Error('Request timeout. Coba lagi.');
+      if (externalSignal?.aborted) throw error;
+      throw Object.assign(new Error('Request timeout. Coba lagi.'), { code: 'API_TIMEOUT' });
     }
     const message = String(error?.message || '');
     if (/failed to fetch|networkerror|load failed|disconnected/i.test(message)) {
@@ -970,8 +1194,9 @@ class TabErrorBoundary extends React.Component {
       console.error('Tab render error:', error, info);
       const message = String(error?.message || '');
       const isChunkLoadError = /Failed to fetch dynamically imported module|Importing a module script failed|Loading chunk|ChunkLoadError/i.test(message);
+      const isStaleReactRuntimeError = /Cannot read properties of null \(reading ['"]use(?:State|Effect|Memo|Callback|Ref|Context|Reducer)['"]\)|Invalid hook call/i.test(message);
       const reloadKey = 'msks-tab-chunk-reload';
-      if (isChunkLoadError && window.sessionStorage?.getItem(reloadKey) !== '1') {
+      if ((isChunkLoadError || isStaleReactRuntimeError) && window.sessionStorage?.getItem(reloadKey) !== '1') {
         window.sessionStorage.setItem(reloadKey, '1');
         const url = new URL(window.location.href);
         url.searchParams.set('v', String(Date.now()));
@@ -1172,12 +1397,14 @@ const Dashboard = ({ onLogout, token, user }) => {
   const [helpOpen, setHelpOpen] = useState(false);
   const [activeInventoryHelpTab, setActiveInventoryHelpTab] = useState(initialRoute.inventoryTab || 'overview');
   const [activeQualityHelpTab, setActiveQualityHelpTab] = useState(initialRoute.qualityTab || 'incoming');
+  const [activeLogisticsHelpTab, setActiveLogisticsHelpTab] = useState(user?.role === 'supplier' ? 'supplier' : 'planner');
   const [inventoryNav, setInventoryNav] = useState(() => (
     initialRoute.inventoryTab ? { tab: initialRoute.inventoryTab, nonce: Date.now() } : null
   ));
   const [qualityNav, setQualityNav] = useState(() => (
     initialRoute.qualityTab ? { tab: initialRoute.qualityTab, nonce: Date.now() } : null
   ));
+  const [logisticsNav, setLogisticsNav] = useState(null);
   const [notificationRecords, setNotificationRecords] = useState([]);
   const [notificationLoading, setNotificationLoading] = useState(false);
   const [notificationError, setNotificationError] = useState('');
@@ -1209,13 +1436,16 @@ const Dashboard = ({ onLogout, token, user }) => {
   }, []);
 
   const apiFetch = useCallback(async (path, options = {}) => {
+      const { suppressErrorToast = false, ...requestOptions } = options;
       try {
-        return await apiRequest(path, options, token);
+        return await apiRequest(path, requestOptions, token);
       } catch (error) {
         if (error?.status === 401 && typeof onLogout === 'function') {
           setTimeout(() => onLogout({ reasonMessage: error.message || 'Sesi berakhir. Silakan login ulang.' }), 0);
         }
-        showToastMessage(error.message || 'Gagal memproses request.');
+        if (!suppressErrorToast && error?.name !== 'AbortError') {
+          showToastMessage(error.message || 'Gagal memproses request.');
+        }
         throw error;
       }
     }, [token, onLogout, showToastMessage]);
@@ -1572,6 +1802,10 @@ const Dashboard = ({ onLogout, token, user }) => {
   const [kanbanCardPreviewReady, setKanbanCardPreviewReady] = useState(false);
   const [kanbanCardPreviewPageIndex, setKanbanCardPreviewPageIndex] = useState(0);
   const [kanbanCardPrintReady, setKanbanCardPrintReady] = useState(false);
+  const [kanbanCardLineFilter, setKanbanCardLineFilter] = useState('all');
+  const [kanbanCardPrintMode, setKanbanCardPrintMode] = useState('current');
+  const [kanbanCardPrintStartPage, setKanbanCardPrintStartPage] = useState(1);
+  const [kanbanCardPrintEndPage, setKanbanCardPrintEndPage] = useState(1);
   const [showInboundCardModal, setShowInboundCardModal] = useState(false);
   const [showDnPrintModal, setShowDnPrintModal] = useState(false);
   const [dnPrintPayload, setDnPrintPayload] = useState(null);
@@ -1630,6 +1864,10 @@ const Dashboard = ({ onLogout, token, user }) => {
       setKanbanCardPreviewReady(false);
       setKanbanCardPreviewPageIndex(0);
       setKanbanCardPrintReady(false);
+      setKanbanCardLineFilter('all');
+      setKanbanCardPrintMode('current');
+      setKanbanCardPrintStartPage(1);
+      setKanbanCardPrintEndPage(1);
       return undefined;
     }
     setKanbanCardPreviewReady(false);
@@ -1735,8 +1973,11 @@ const Dashboard = ({ onLogout, token, user }) => {
   const [isAutoTriggering, setIsAutoTriggering] = useState(false);
   const currentYear = new Date().getFullYear();
   const [prlRows, setPrlRows] = useState([]);
+  const prlRowsRequestRef = useRef(0);
   const [prlLoading, setPrlLoading] = useState(false);
   const [prlImportSummary, setPrlImportSummary] = useState(null);
+  const [prlReleaseSummary, setPrlReleaseSummary] = useState(null);
+  const [prlReleaseLoading, setPrlReleaseLoading] = useState(false);
   const [prlImportHistoryRows, setPrlImportHistoryRows] = useState([]);
   const [prlImportHistoryLoading, setPrlImportHistoryLoading] = useState(false);
   const [prlImportHistoryError, setPrlImportHistoryError] = useState('');
@@ -1915,6 +2156,8 @@ const Dashboard = ({ onLogout, token, user }) => {
     id: '',
     name: '',
     type: 'Supplier',
+    supplyCategory: '',
+    sspCustomerId: '',
     role: 'Delivery Note',
     email: '',
     leadTimeDays: '',
@@ -1987,6 +2230,7 @@ const Dashboard = ({ onLogout, token, user }) => {
     partNo: '',
     category: '',
     unit: '',
+    materialSpec: '',
     typePack: '',
     model: '',
     location: '',
@@ -2150,12 +2394,12 @@ const Dashboard = ({ onLogout, token, user }) => {
       || tokens.includes('kilograms')
       || normalized.includes('berat');
   };
-  const isPackingWithinTolerance = (actualQty, standardQty, tolerance = 0.25) => {
+  const isPackingWithinTolerance = (actualQty, standardQty, tolerance = 0.15) => {
     const actual = Number(actualQty);
     const standard = Number(standardQty);
     const toleranceValue = Number(tolerance);
     if (!Number.isFinite(actual) || !Number.isFinite(standard) || actual <= 0 || standard <= 0) return false;
-    const safeTolerance = Number.isFinite(toleranceValue) && toleranceValue > 0 ? toleranceValue : 0.25;
+    const safeTolerance = Number.isFinite(toleranceValue) && toleranceValue > 0 ? toleranceValue : 0.15;
     return actual >= (standard * (1 - safeTolerance)) && actual <= (standard * (1 + safeTolerance));
   };
   const normalizeQtyByNsp = (qty, itemCode) => {
@@ -2278,13 +2522,7 @@ const Dashboard = ({ onLogout, token, user }) => {
       standardTime: Number.isFinite(fallbackCycleTime) ? Math.max(0, fallbackCycleTime) : 0,
     }];
   };
-  const getMasterLocationLabel = (location) => {
-    if (!location) return '';
-    const locationId = String(location.id || '').trim();
-    const locationType = String(location.line_description || location.lineDescription || location.category || location.type || '').trim();
-    const fifoLane = String(location.fifo_lane || location.fifoLane || '').trim();
-    return [locationId, locationType, fifoLane].filter(Boolean).join(' - ');
-  };
+  const getMasterLocationLabel = formatMasterLocationLabel;
   const resolveMasterLocationId = (value) => {
     const raw = String(value || '').trim();
     if (!raw) return '';
@@ -2319,7 +2557,7 @@ const Dashboard = ({ onLogout, token, user }) => {
         locationId,
         locationType,
         fifoLane,
-        `${locationId} - ${locationType}`,
+        formatMasterLocationLabel(location),
         `${locationId} - ${locationType}`,
         `${locationId} - ${locationType}${fifoLane ? ` - ${fifoLane}` : ''}`,
       ].filter(Boolean);
@@ -2615,6 +2853,9 @@ const Dashboard = ({ onLogout, token, user }) => {
     if (mainTab === 'quality') {
       base = HELP_QUALITY_TAB_CONTENT[activeQualityHelpTab] || HELP_CONTENT.quality;
     }
+    if (mainTab === 'logistics') {
+      base = HELP_LOGISTICS_TAB_CONTENT[activeLogisticsHelpTab] || HELP_CONTENT.logistics;
+    }
     let detailLabel = '';
     if (mainTab === 'reports') detailLabel = HELP_REPORT_LABELS[reportTab] || '';
     if (mainTab === 'masterref') detailLabel = HELP_MASTER_REF_LABELS[masterRefTab] || '';
@@ -2623,11 +2864,12 @@ const Dashboard = ({ onLogout, token, user }) => {
         ? HELP_KANBAN_LABELS.master
         : HELP_KANBAN_LABELS[kanbanSubTab] || '';
     }
-    const links = (base.links || []).filter((link) => !(
-      link?.mainTab === 'inventory'
-      && link?.inventoryTab === 'opname'
-      && !canManageItems
-    ));
+    const supplierLogisticsViews = ['supplier', 'trucking', 'schedule', 'kpi'];
+    const links = (base.links || []).filter((link) => {
+      if (link?.mainTab === 'inventory' && link?.inventoryTab === 'opname' && !canManageItems) return false;
+      if (isSupplier && link?.mainTab === 'logistics' && link?.logisticsView && !supplierLogisticsViews.includes(link.logisticsView)) return false;
+      return true;
+    });
     return {
       ...base,
       links,
@@ -2637,7 +2879,7 @@ const Dashboard = ({ onLogout, token, user }) => {
         ? (REPORT_DESCRIPTIONS[reportTab] || base.subtitle)
         : base.subtitle,
     };
-  }, [activeInventoryHelpTab, activeQualityHelpTab, canManageItems, kanbanSubTab, kanbanView, mainTab, masterRefTab, reportTab]);
+  }, [activeInventoryHelpTab, activeLogisticsHelpTab, activeQualityHelpTab, canManageItems, isSupplier, kanbanSubTab, kanbanView, mainTab, masterRefTab, reportTab]);
   const reportMenuGroups = useMemo(() => {
     const groups = [
       {
@@ -2657,6 +2899,7 @@ const Dashboard = ({ onLogout, token, user }) => {
         icon: Package,
         reports: [
           { key: 'stock-coverage', label: 'Stock Coverage', icon: BarChart3, access: canViewReport },
+          { key: 'daily-stock-summary', label: 'Daily Stock Summary', icon: BarChart3, access: canViewReport },
           { key: 'stock-by-customer', label: 'Stok per Customer', icon: BarChart3, access: canViewReport },
           { key: 'slow-moving', label: 'Slow & Dead Stock', icon: TrendingDown, access: canViewReport },
           { key: 'item-summary', label: 'Laporan per Barang', icon: Package, access: canViewReport },
@@ -2977,6 +3220,7 @@ const Dashboard = ({ onLogout, token, user }) => {
     manageMaster: false,
     manageVendors: false,
     manageItems: false,
+    managePackingAssets: false,
     viewPrl: false,
     prlProcess: false,
     prlImport: false,
@@ -3012,7 +3256,7 @@ const Dashboard = ({ onLogout, token, user }) => {
     },
     {
       title: 'Transaksi & PR',
-      keys: ['viewPrl', 'prlProcess', 'prlImport', 'editSchedules', 'production', 'quality'],
+      keys: ['viewPrl', 'prlProcess', 'prlImport', 'editSchedules', 'production', 'quality', 'managePackingAssets'],
     },
     {
       title: 'Sistem & Admin',
@@ -3026,6 +3270,7 @@ const Dashboard = ({ onLogout, token, user }) => {
     manageMaster: 'Manage Master',
     manageVendors: 'Manage Vendor',
     manageItems: 'Manage Item',
+    managePackingAssets: 'Kelola Aset Packing',
     viewPrl: 'View PRL',
     prlProcess: 'PRL Process',
     prlImport: 'PRL Import',
@@ -3222,6 +3467,10 @@ const Dashboard = ({ onLogout, token, user }) => {
       setActiveQualityHelpTab(link.qualityTab);
       setQualityNav({ tab: link.qualityTab, nonce: Date.now() });
     }
+    if (link?.logisticsView) {
+      setActiveLogisticsHelpTab(link.logisticsView);
+      setLogisticsNav({ view: link.logisticsView, nonce: Date.now() });
+    }
     if (link?.reportTab) setReportTab(link.reportTab);
     if (link?.masterRefTab) setMasterRefTab(link.masterRefTab);
     if (link?.kanbanView) setKanbanView(link.kanbanView);
@@ -3333,14 +3582,16 @@ const Dashboard = ({ onLogout, token, user }) => {
     return false;
   }, [aiConfigured, canUseAI, isAdmin, refreshAiConfigStatus, setMainTab]);
 
-  const createSchedule = (payload) => apiFetch('/api/schedules', {
+  const createSchedule = (payload, { suppressErrorToast = false } = {}) => apiFetch('/api/schedules', {
     method: 'POST',
+    suppressErrorToast,
     body: JSON.stringify(payload),
   });
 
-  const createSchedulesBulk = (items) => apiFetch('/api/schedules/bulk', {
+  const createSchedulesBulk = (items, { suppressErrorToast = false, includeOutcome = false } = {}) => apiFetch('/api/schedules/bulk', {
     method: 'POST',
-    body: JSON.stringify({ items }),
+    suppressErrorToast,
+    body: JSON.stringify({ items, includeOutcome }),
   });
 
   const updateSchedule = (id, payload) => apiFetch(`/api/schedules/${id}`, {
@@ -3596,15 +3847,18 @@ const Dashboard = ({ onLogout, token, user }) => {
   const handleResetUserPassword = async (userRow) => {
     const username = String(userRow?.username || '').trim();
     if (!userRow?.id || !username) return;
-    const confirmed = window.confirm(`Reset password user "${username}" ke default ${DEFAULT_RESET_PASSWORD}?`);
+    const confirmed = window.confirm(`Reset password user "${username}"? Password sementara yang unik akan dibuat dan ditampilkan setelah reset.`);
     if (!confirmed) return;
     setUserResettingId(userRow.id);
     try {
       const result = await apiFetch(`/api/users/${userRow.id}/reset-password`, {
         method: 'POST',
       });
-      showToastMessage(result?.message || `Password ${username} berhasil direset ke ${DEFAULT_RESET_PASSWORD}.`, '', null, 'success');
-      alert(`Password user "${username}" sudah direset ke default: ${result?.defaultPassword || DEFAULT_RESET_PASSWORD}`);
+      if (!result?.temporaryPassword) {
+        throw new Error('Server tidak mengembalikan password sementara. Hubungi administrator sebelum mencoba reset lagi.');
+      }
+      showToastMessage(result?.message || `Password ${username} berhasil direset.`, '', null, 'success');
+      alert(`Password sementara user "${username}":\n\n${result.temporaryPassword}\n\nBagikan melalui kanal aman dan minta user segera menggantinya.`);
     } catch (error) {
       alert(`Gagal reset password user "${username}": ${error.message || 'Unknown error'}`);
     } finally {
@@ -4078,6 +4332,8 @@ const Dashboard = ({ onLogout, token, user }) => {
     getTimingFlag,
     getPrintStatusClass,
     handleAddPlan,
+    scheduleSaveResult,
+    scheduleSaving,
     handleCancelEdit,
     handleEdit,
     handleUpdateActual,
@@ -4671,6 +4927,7 @@ const Dashboard = ({ onLogout, token, user }) => {
     return {
       name: supplierName,
       code: supplierCode,
+      vendorId: vendor?.id || vendorId,
       attention: vendor?.email || '-',
     };
   };
@@ -4777,6 +5034,15 @@ const Dashboard = ({ onLogout, token, user }) => {
 
   const isAutoDraftPrlRow = (row) => Number(row?.suggestedQty || 0) > 0;
   const prlActiveMonthKey = prlFilters.month || monthKeyByIndex[new Date().getMonth()];
+  const prlForecastSlots = [1, 2, 3].map((offset) => {
+    const date = new Date(Number(prlFilters.year || currentYear), monthKeyByIndex.indexOf(prlActiveMonthKey) + offset, 1);
+    return { offset, year: date.getFullYear(), key: monthKeyByIndex[date.getMonth()], label: monthLabelByIndex[date.getMonth()] };
+  });
+  const getPrlPeriodQty = (row, slot) => {
+    const yearOffset = slot.year - Number(row.year);
+    const months = yearOffset === 0 ? row.months : row.adjacentYearMonths?.[yearOffset];
+    return months?.[slot.key];
+  };
   const prlActiveMonthLabel = prlMonthLabel(prlActiveMonthKey) || monthLabelByIndex[new Date().getMonth()];
   const sanitizePrlDownloadPart = (value, fallback = 'all') => {
     const clean = String(value || '').trim().toLowerCase().replace(/\s+/g, '-').replace(/[^a-z0-9-]/g, '');
@@ -4844,7 +5110,8 @@ const Dashboard = ({ onLogout, token, user }) => {
       if (prlFilters.year && String(row.year || '') !== String(prlFilters.year)) return false;
       if (prlFilters.month) {
         const monthValue = Number(row.months?.[prlFilters.month] || 0);
-        if (!monthValue && !supplierFilter) return false;
+        const hasForecast = prlForecastSlots.some((slot) => Number(getPrlPeriodQty(row, slot) || 0) > 0);
+        if (!monthValue && !hasForecast && !supplierFilter) return false;
       }
       if (prlFilters.shortage && prlFilters.month) {
         const need = Number(row.months?.[prlFilters.month] || 0);
@@ -4890,6 +5157,7 @@ const Dashboard = ({ onLogout, token, user }) => {
     const partNoFilter = itemTableFilters.partNo.trim().toLowerCase();
     const modelFilter = itemTableFilters.model.trim().toLowerCase();
     const unitFilter = itemTableFilters.unit.trim().toLowerCase();
+    const materialSpecFilter = itemTableFilters.materialSpec.trim().toLowerCase();
     const typePackFilter = itemTableFilters.typePack.trim().toLowerCase();
     const locationFilter = itemTableFilters.location.trim();
     const supplierFilter = itemTableFilters.supplier.trim();
@@ -4933,6 +5201,7 @@ const Dashboard = ({ onLogout, token, user }) => {
         if (!modelHay.includes(modelFilter)) return false;
       }
       if (unitFilter && !String(item.unit || '').toLowerCase().includes(unitFilter)) return false;
+      if (materialSpecFilter && !formatMaterialSpecification(item, masterCategories).toLowerCase().includes(materialSpecFilter)) return false;
       if (typePackFilter && !String(item.type_pack || '').toLowerCase().includes(typePackFilter)) return false;
       if (itemTableFilters.category && resolveItemCategoryCode(item.type) !== itemTableFilters.category) return false;
       if (locationFilter && String(item.location_id || '').trim() !== locationFilter) return false;
@@ -4953,13 +5222,14 @@ const Dashboard = ({ onLogout, token, user }) => {
       }
       return true;
     });
-  }, [masterItemsWithModelCodes, itemTableFilters, itemSupplierMap, itemCustomerMap, itemDuplicateKeySets, masterModelsMap, resolveModelCodesFromMaster]);
+  }, [masterItemsWithModelCodes, itemTableFilters, itemSupplierMap, itemCustomerMap, itemDuplicateKeySets, masterModelsMap, resolveModelCodesFromMaster, masterCategories]);
 
   const fetchPrlRows = async (yearValue, { silent = false } = {}) => {
     if (!canViewPrl) {
       if (!silent) setPrlLoading(false);
       return;
     }
+    const requestId = ++prlRowsRequestRef.current;
     if (!silent && !prlRows.length) setPrlLoading(true);
     try {
       const yearParam = yearValue || prlFilters.year || currentYear;
@@ -4969,6 +5239,7 @@ const Dashboard = ({ onLogout, token, user }) => {
         query: {
           year: yearParam,
           supplier: prlFilters.supplier,
+          focusMonth: prlActiveMonthKey,
         },
       });
       const selectedSupplier = String(prlFilters.supplier || '').trim();
@@ -5010,8 +5281,8 @@ const Dashboard = ({ onLogout, token, user }) => {
           const rowModelCodes = resolveModelCodesFromMaster(rowModelSource);
           const supplierRows = Array.isArray(row.suppliers) ? row.suppliers : [];
           const supplierAllocation = computeSupplierShare(supplierRows);
-          const monthValues = Object.fromEntries(
-            Object.entries(row.months || {}).map(([monthKey, monthValue]) => [
+          const allocateMonths = (months) => Object.fromEntries(
+            Object.entries(months || {}).map(([monthKey, monthValue]) => [
               monthKey,
               Number((Number(monthValue || 0) * supplierAllocation.shareRatio).toFixed(2)),
             ]),
@@ -5028,7 +5299,11 @@ const Dashboard = ({ onLogout, token, user }) => {
             typePack: row.type_pack || row.item_type_pack || '',
             typePackName: row.type_pack_name || '',
             volume: row.volume || '',
-            months: monthValues,
+            months: allocateMonths(row.months),
+            adjacentYearMonths: {
+              [-1]: allocateMonths(row.previous_year_months),
+              [1]: allocateMonths(row.next_year_months),
+            },
             status: row.status || {},
             category: row.category || '',
             categoryName: row.category_name || '',
@@ -5119,13 +5394,15 @@ const Dashboard = ({ onLogout, token, user }) => {
           });
         normalized = [...normalized, ...extraRows].sort((left, right) => String(left.uniq || '').localeCompare(String(right.uniq || '')));
       }
+      if (requestId !== prlRowsRequestRef.current) return;
       setPrlRows(normalized);
-      dataCacheRef.current.prlLoadedYear = `${yearParam}:${prlFilters.supplier || 'all'}`;
+      dataCacheRef.current.prlLoadedYear = `${yearParam}:${prlFilters.supplier || 'all'}:${prlActiveMonthKey}`;
     } catch (error) {
+      if (requestId !== prlRowsRequestRef.current) return;
       if (!canViewPrl && /forbidden|unauthorized|403|401/i.test(String(error?.message || ''))) return;
       showToastMessage(`Gagal memuat PRL: ${error.message || 'Unknown error'}`);
     } finally {
-      if (!silent && !prlRows.length) setPrlLoading(false);
+      if (requestId === prlRowsRequestRef.current) setPrlLoading(false);
     }
   };
 
@@ -5133,11 +5410,11 @@ const Dashboard = ({ onLogout, token, user }) => {
     if (mainTab !== 'prl') return;
     if (!canViewPrl) return;
     const yearParam = prlFilters.year || currentYear;
-    const cacheKey = `${yearParam}:${prlFilters.supplier || 'all'}`;
+    const cacheKey = `${yearParam}:${prlFilters.supplier || 'all'}:${prlActiveMonthKey}`;
     const supplierScopedMasterReady = !prlFilters.supplier || (masterItems.length > 0 && itemSupplierMap.size > 0);
     const silent = dataCacheRef.current.prlLoadedYear === cacheKey && supplierScopedMasterReady;
     fetchPrlRows(yearParam, { silent });
-  }, [mainTab, canViewPrl, prlFilters.year, prlFilters.supplier, masterItems.length, itemSupplierMap.size, masterModels.length]);
+  }, [mainTab, canViewPrl, prlFilters.year, prlFilters.supplier, prlActiveMonthKey, masterItems.length, itemSupplierMap.size, masterModels.length]);
 
   const buildPrlTemplateRows = () => ([
     {
@@ -5203,633 +5480,82 @@ const Dashboard = ({ onLogout, token, user }) => {
 
   const handlePrlPrintPdf = async () => {
     if (!filteredPrlRows.length) {
-      alert('Tidak ada data PRL untuk dicetak.');
+      showToastMessage('Tidak ada data PRL untuk dicetak.');
       return;
     }
-    const prlFormat = requireConfigFormat(masterConfig.prlFormat, 'PRL format');
-    if (!prlFormat) return;
-    let jsPDF;
-    let autoTable;
-    try {
-      const jsPDFModule = await import('jspdf');
-      const autoTableModule = await import('jspdf-autotable');
-      jsPDF = jsPDFModule.jsPDF || jsPDFModule.default;
-      autoTable = autoTableModule.default || autoTableModule;
-    } catch (error) {
-      alert('Modul PDF belum terpasang. Jalankan: npm install jspdf jspdf-autotable');
-      return;
-    }
-    if (!jsPDF || !autoTable) {
-      alert('Modul PDF tidak tersedia.');
-      return;
-    }
-
-    const loadImageAsDataUrl = (src) => new Promise((resolve) => {
-      const img = new Image();
-      img.crossOrigin = 'anonymous';
-      img.onload = () => {
-        const canvas = document.createElement('canvas');
-        canvas.width = img.width;
-        canvas.height = img.height;
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          ctx.drawImage(img, 0, 0);
-          resolve(canvas.toDataURL('image/png'));
-        } else {
-          resolve(null);
-        }
-      };
-      img.onerror = () => resolve(null);
-      img.src = src;
-    });
-
-    const logoData = await loadImageAsDataUrl(logoPrl || logoMatra);
-    const baseYear = Number(prlFilters.year) || currentYear;
-    const rawMonthIndex = prlFilters.month ? monthKeyByIndex.indexOf(prlFilters.month) : new Date().getMonth();
-    const baseMonthIndex = rawMonthIndex >= 0 ? rawMonthIndex : new Date().getMonth();
-    const formatShortMonthLabel = (monthIndex, yearValue) => {
-      const rawLabel = monthLabelByIndex[monthIndex] || '';
-      const monthLabel = rawLabel
-        ? `${rawLabel.charAt(0)}${rawLabel.slice(1).toLowerCase()}`
-        : '';
-      const yearShort = String(yearValue || '').slice(-2);
-      return `${monthLabel}-${yearShort}`;
-    };
+    const year = Number(prlFilters.year) || currentYear;
+    const month = prlActiveMonthKey;
+    const focusIndex = monthKeyByIndex.indexOf(month);
     const monthSlots = [-1, 0, 1, 2, 3].map((offset) => {
-      let idx = baseMonthIndex + offset;
-      let year = baseYear;
-      while (idx < 0) { idx += 12; year -= 1; }
-      while (idx >= 12) { idx -= 12; year += 1; }
+      const date = new Date(year, focusIndex + offset, 1);
+      const slotYear = date.getFullYear();
+      const key = monthKeyByIndex[date.getMonth()];
+      const label = monthLabelByIndex[date.getMonth()];
       return {
-        idx,
-        year,
-        key: monthKeyByIndex[idx],
-        label: formatShortMonthLabel(idx, year),
-        workDays: getWorkingDays(monthKeyByIndex[idx], year),
+        key,
+        year: slotYear,
+        monthLabel: `${label.charAt(0)}${label.slice(1).toLowerCase()}-${String(slotYear).slice(-2)}`,
+        workingDays: getWorkingDays(key, slotYear),
       };
     });
-    const periodLabel = monthSlots[1].label;
-    const printDate = new Date().toLocaleDateString('id-ID');
-
-    const selectedSupplierInfo = (() => {
-      const supplierRaw = String(prlFilters.supplier || '').trim();
-      if (!supplierRaw) return null;
-      const supplierVendor = masterVendors.find((vendor) => (
-        String(vendor.id || '').trim().toLowerCase() === supplierRaw.toLowerCase()
-        || String(vendor.name || '').trim().toLowerCase() === supplierRaw.toLowerCase()
+    const selected = String(prlFilters.supplier || '').trim();
+    const selectedVendor = selected && masterVendors.find((vendor) => (
+      String(vendor.id || '').toLowerCase() === selected.toLowerCase()
+      || String(vendor.name || '').toLowerCase() === selected.toLowerCase()
+    ));
+    const groups = new Map();
+    for (const row of filteredPrlRows) {
+      const info = selected
+        ? { code: selectedVendor?.id || selected, name: selectedVendor?.name || selected }
+        : resolvePrlSupplierInfo(row);
+      const key = String(info.vendorId || info.code || 'UNASSIGNED').trim().toUpperCase();
+      if (!groups.has(key)) groups.set(key, { supplier: { ...info, code: key }, rows: [] });
+      const quantities = monthSlots.map((slot) => Number(getPrlPeriodQty(row, slot) || 0));
+      const [nMinus1, n, nPlus1, nPlus2, nPlus3] = quantities;
+      const item = masterItemsByCode.get(row.uniq);
+      const snp = Number(row.qtyPerKanban ?? item?.pack_qty ?? 0);
+      const dailyQty = (qty, slot) => {
+        if (qty <= 0 || !Number(slot.workingDays)) return 0;
+        const average = qty / slot.workingDays;
+        return snp > 0 ? Math.ceil(average / snp) * snp : Math.ceil(average);
+      };
+      const weekBase = Math.floor(n / 4);
+      const weekRemainder = n - weekBase * 4;
+      const [weekI, weekII, weekIII, weekIV] = [0, 1, 2, 3].map((index) => (
+        weekBase + Math.min(1, Math.max(0, weekRemainder - index))
       ));
-      const supplierCode = String(supplierVendor?.id || supplierRaw)
-        .replace(/\s+/g, '')
-        .replace(/[^A-Za-z0-9-]/g, '')
-        .toUpperCase() || 'UNASSIGNED';
-      return {
-        name: supplierVendor?.name || supplierRaw,
-        code: supplierCode,
-        attention: supplierVendor?.email || '-',
-      };
-    })();
-
-    const resolveSupplierInfo = (row) => selectedSupplierInfo || resolvePrlSupplierInfo(row);
-
-    const grouped = new Map();
-    filteredPrlRows.forEach((row) => {
-      const info = resolveSupplierInfo(row);
-      const key = info.code || info.name;
-      if (!grouped.has(key)) {
-        grouped.set(key, { info, rows: [] });
-      }
-      grouped.get(key).rows.push(row);
-    });
-    if (grouped.size === 0) {
-      grouped.set('ALL', { info: { name: 'All Supplier', code: 'ALL', attention: '-' }, rows: filteredPrlRows });
-    }
-
-    const doc = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'a4' });
-    const pageWidth = doc.internal.pageSize.getWidth();
-    const pageHeight = doc.internal.pageSize.getHeight();
-    const margin = 24;
-
-    const signatureCards = [
-      { title: 'Confirmation', role: '' },
-      { title: 'Acknowledged', role: 'Div. Head PPIC' },
-      { title: 'Approved', role: 'Sec. Head MKT' },
-      { title: 'Checked', role: 'Sec. Head PPIC' },
-      { title: 'Prepared', role: 'Staff PPIC' },
-    ];
-
-    const drawHeader = (supplierInfo, prlNo, showSignature = true) => {
-      const top = 16;
-      const logoWidth = 58;
-      const logoHeight = 32;
-      if (logoData) {
-        doc.addImage(logoData, 'PNG', margin, top, logoWidth, logoHeight);
-      }
-      const textX = logoData ? margin + logoWidth + 10 : margin;
-      doc.setFontSize(10);
-      doc.setTextColor(30);
-      doc.text('PT. MATRA RODA PIRANTI', textX, top + 11);
-      doc.setFontSize(7.5);
-      doc.setTextColor(80);
-      doc.text('PRODUCTION CONTROL DEPARTMENT', textX, top + 23);
-      doc.text('PART PROCUREMENT & LOGISTIC DEPARTMENT', textX, top + 33);
-
-      const boxW = 112;
-      const boxH = 42;
-      const boxX = (pageWidth - boxW) / 2;
-      const boxY = top + 2;
-      doc.setDrawColor(100);
-      doc.rect(boxX, boxY, boxW, boxH);
-      doc.setFillColor(90, 99, 109);
-      doc.rect(boxX, boxY, boxW, 14, 'F');
-      doc.setFontSize(7);
-      doc.setTextColor(255);
-      doc.text('#PRL NUMBER', boxX + boxW / 2, boxY + 10, { align: 'center' });
-      doc.setFontSize(10);
-      doc.setTextColor(60);
-      doc.text(prlNo, boxX + boxW / 2, boxY + 30, { align: 'center' });
-
-      const infoTop = top + 48;
-      doc.setFontSize(7.5);
-      doc.setTextColor(60);
-      doc.text('FORECAST ORDER', margin, infoTop);
-      doc.text(`MONTH : ${periodLabel}`, margin, infoTop + 12);
-      doc.text(`SUPPLIER : ${supplierInfo.name}`, margin, infoTop + 24);
-      doc.text(`CODE : ${supplierInfo.code || '-'}`, margin, infoTop + 36);
-
-      doc.setFontSize(7);
-      doc.setTextColor(90);
-      doc.text(`PRINT DATE : ${printDate}`, pageWidth - margin, infoTop + 54, { align: 'right' });
-
-      doc.setDrawColor(180);
-      if (showSignature) {
-        const signatureGap = 4;
-        const signatureBoxHeight = 36;
-        const signatureHeaderHeight = 9;
-        const signatureAreaLeft = boxX + boxW + 14;
-        const signatureAreaRight = pageWidth - margin;
-        const signatureAvailableWidth = Math.max(0, signatureAreaRight - signatureAreaLeft);
-        const signatureBoxWidth = Math.max(48, Math.floor(
-          (signatureAvailableWidth - signatureGap * (signatureCards.length - 1)) / signatureCards.length,
-        ));
-        const signatureTotalWidth = signatureCards.length * signatureBoxWidth
-          + (signatureCards.length - 1) * signatureGap;
-        const signatureStartX = signatureAreaLeft + Math.max(0, (signatureAvailableWidth - signatureTotalWidth) / 2);
-        const signatureBoxY = top + 16;
-        const signatureRoleY = signatureBoxY + signatureBoxHeight + 8;
-        signatureCards.forEach((card, index) => {
-          const x = signatureStartX + index * (signatureBoxWidth + signatureGap);
-          doc.setFillColor(236, 239, 243);
-          doc.rect(x, signatureBoxY, signatureBoxWidth, signatureHeaderHeight, 'F');
-          doc.setDrawColor(110);
-          doc.setLineWidth(0.6);
-          doc.roundedRect(x, signatureBoxY, signatureBoxWidth, signatureBoxHeight, 2, 2);
-          doc.line(x, signatureBoxY + signatureHeaderHeight, x + signatureBoxWidth, signatureBoxY + signatureHeaderHeight);
-          doc.setFont('helvetica', 'bold');
-          doc.setFontSize(5);
-          doc.setTextColor(45);
-          doc.text(card.title.toUpperCase(), x + signatureBoxWidth / 2, signatureBoxY + 6.5, { align: 'center' });
-          const signLineY = signatureBoxY + signatureBoxHeight - 8;
-          doc.setDrawColor(145);
-          doc.setLineWidth(0.4);
-          doc.line(x + 6, signLineY, x + signatureBoxWidth - 6, signLineY);
-          doc.setFont('helvetica', 'normal');
-          doc.setFontSize(4.8);
-          doc.setTextColor(120);
-          doc.text('Nama & Tanda Tangan', x + signatureBoxWidth / 2, signLineY - 1.5, { align: 'center' });
-          if (card.role) {
-            doc.setFont('helvetica', 'normal');
-            doc.setFontSize(5.5);
-            doc.setTextColor(55);
-            doc.text(card.role, x + signatureBoxWidth / 2, signatureRoleY, { align: 'center' });
-          }
-        });
-        doc.setFont('helvetica', 'normal');
-      }
-
-      const separatorY = infoTop + 62;
-      doc.line(margin, separatorY, pageWidth - margin, separatorY);
-    };
-
-    const getMonthValue = (row, slot) => {
-      if (Number(row.year) !== Number(slot.year)) return 0;
-      return Number(row.months?.[slot.key] || 0);
-    };
-
-    const buildPrlNumber = (supplierInfo, counterValue = 1) => {
-      const format = prlFormat;
-      const yearFull = String(baseYear);
-      const yearShort = yearFull.slice(-2);
-      const monthValue = String(baseMonthIndex + 1).padStart(2, '0');
-      const romanMonths = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X', 'XI', 'XII'];
-      const romanMonth = romanMonths[baseMonthIndex] || '';
-      const supplierCode = String(supplierInfo.code || supplierInfo.name || 'ALL')
-        .replace(/\s+/g, '')
-        .replace(/[^A-Za-z0-9-]/g, '')
-        .toUpperCase();
-      const supplierName = String(supplierInfo.name || supplierInfo.code || 'ALL')
-        .replace(/\s+/g, '')
-        .replace(/[^A-Za-z0-9-]/g, '')
-        .toUpperCase();
-      let result = format
-        .replaceAll('{SUPPLIER_CODE}', supplierCode)
-        .replaceAll('{SUPPLIER}', supplierName)
-        .replaceAll('{YEAR}', yearFull)
-        .replaceAll('{YY}', yearShort)
-        .replaceAll('{MONTH}', monthValue)
-        .replaceAll('{ROMAN_MONTH}', romanMonth);
-      result = result.replace(/{COUNTER(?::(\d+))?}/gi, (_match, pad) => {
-        const padValue = Number(pad || 3);
-        return String(counterValue).padStart(padValue, '0');
+      groups.get(key).rows.push({
+        itemCode: row.uniq,
+        partNo: row.partNo,
+        description: row.description,
+        model: String(formatModelCodes(masterModelsMap, row.modelCodes) || row.model || '').split(' - ')[0],
+        snp,
+        qtyDayMinusOne: dailyQty(nMinus1, monthSlots[0]),
+        qtyDayCurrent: dailyQty(n, monthSlots[1]),
+        uom: row.uom || item?.unit || item?.uom,
+        typePack: row.typePackName || packingNameByCode.get(getPrlTypePack(row)) || getPrlTypePack(row),
+        weekI, weekII, weekIII, weekIV,
+        months: { nMinus1, n, nPlus1, nPlus2, nPlus3 },
       });
-      return result;
-    };
-
-    let firstGroup = true;
-    let prlCounter = 0;
-    const prlGroups = Array.from(grouped.values()).sort((a, b) => {
-      const aKey = String(a.info?.code || a.info?.name || '').toLowerCase();
-      const bKey = String(b.info?.code || b.info?.name || '').toLowerCase();
-      return aKey.localeCompare(bKey);
-    });
-    for (const group of prlGroups) {
-      if (!firstGroup) doc.addPage();
-      firstGroup = false;
-      const supplierInfo = group.info;
-      prlCounter += 1;
-      const prlNo = buildPrlNumber(supplierInfo, prlCounter);
-
-      const buildMonthHeaderLabel = (slot) => {
-        const workValue = slot.workDays ?? '-';
-        return `(${slot.label})\n(${workValue} HK)`;
-      };
-      const getVolPerDayForSlot = (qty, slot) => {
-        const workDays = Number(slot.workDays || 0);
-        if (!workDays || !qty) return '';
-        return qty / workDays;
-      };
-      const roundUpToPack = (value, pack) => {
-        if (!Number.isFinite(value) || value <= 0) return '';
-        if (Number.isFinite(pack) && pack > 0) return Math.ceil(value / pack) * pack;
-        return Math.ceil(value);
-      };
-      const head = [
-        [
-          { content: 'No', rowSpan: 2 },
-          { content: 'Part No / Deskripsi', rowSpan: 2 },
-          { content: 'Model', rowSpan: 2 },
-          { content: 'SNP', rowSpan: 2 },
-          { content: 'QTY/DAY', colSpan: 2, styles: { halign: 'center' } },
-          { content: 'UOM', rowSpan: 2 },
-          { content: 'Type Pack', rowSpan: 2 },
-          { content: 'QTY/WEEK', colSpan: 4, styles: { halign: 'center' } },
-          { content: `N-1\n${buildMonthHeaderLabel(monthSlots[0])}`, rowSpan: 2 },
-          { content: `N\n${buildMonthHeaderLabel(monthSlots[1])}`, rowSpan: 2 },
-          { content: `N+1\n${buildMonthHeaderLabel(monthSlots[2])}`, rowSpan: 2 },
-          { content: `N+2\n${buildMonthHeaderLabel(monthSlots[3])}`, rowSpan: 2 },
-          { content: `N+3\n${buildMonthHeaderLabel(monthSlots[4])}`, rowSpan: 2 },
-          { content: 'Fluctuation\n(N-1 => N)', rowSpan: 2 },
-        ],
-        [
-          'N-1',
-          'N',
-          'I',
-          'II',
-          'III',
-          'IV',
-        ],
-      ];
-
-      const body = group.rows.map((row, idx) => {
-        const nMinus = getMonthValue(row, monthSlots[0]);
-        const nValue = getMonthValue(row, monthSlots[1]);
-        let diffPct = 0;
-        let trend = '->';
-        if (nMinus > 0) {
-          diffPct = ((nValue - nMinus) / nMinus) * 100;
-          if (diffPct > 5) trend = 'UP';
-          else if (diffPct < -5) trend = 'DOWN';
-        }
-        const diffValue = nMinus > 0 ? Math.round(diffPct) : null;
-        const diffLabel = nMinus > 0 ? `${trend} ${formatNumber0(diffValue)}%` : '-';
-        const color = trend === 'UP'
-          ? [185, 28, 28]
-          : trend === 'DOWN'
-            ? [21, 128, 61]
-            : [31, 41, 55];
-
-        const itemCode = row.uniq || '';
-        const partNoValue = row.partNo || '';
-        const itemLabel = itemCode && partNoValue
-          ? `${itemCode} / ${partNoValue}`
-          : (itemCode || partNoValue || '');
-        const partLabel = `${itemLabel}\n${row.description || ''}`.trim();
-        const modelLabel = String(formatModelCodes(masterModelsMap, row.modelCodes) || row.model || '-').split(' - ')[0] || '-';
-        const stdPackRaw = row.qtyPerKanban ?? masterItemsByCode.get(row.uniq)?.pack_qty ?? '';
-        const stdPack = Number(stdPackRaw);
-        const typePack = row.typePackName || packingNameByCode.get(getPrlTypePack(row)) || getPrlTypePack(row) || '-';
-        const volPerDayNMinus = roundUpToPack(getVolPerDayForSlot(nMinus, monthSlots[0]), stdPack);
-        const volPerDayN = roundUpToPack(getVolPerDayForSlot(nValue, monthSlots[1]), stdPack);
-        const uomValue = row.uom
-          || masterItemsByCode.get(row.uniq)?.unit
-          || masterItemsByCode.get(row.uniq)?.uom
-          || '-';
-        const weekBase = nValue ? Math.floor(nValue / 4) : 0;
-        const weekRemainder = nValue ? nValue - weekBase * 4 : 0;
-        const weekValues = [
-          weekBase + (weekRemainder > 0 ? 1 : 0),
-          weekBase + (weekRemainder > 1 ? 1 : 0),
-          weekBase + (weekRemainder > 2 ? 1 : 0),
-          weekBase,
-        ];
-        return [
-          idx + 1,
-          partLabel,
-          modelLabel,
-          formatNumber0(stdPackRaw),
-          formatNumber0(volPerDayNMinus),
-          formatNumber0(volPerDayN),
-          uomValue,
-          typePack,
-          ...weekValues.map((value) => formatNumber0(value)),
-          formatNumber0(nMinus),
-          formatNumber0(nValue),
-          formatNumber0(getMonthValue(row, monthSlots[2])),
-          formatNumber0(getMonthValue(row, monthSlots[3])),
-          formatNumber0(getMonthValue(row, monthSlots[4])),
-          { content: diffLabel, styles: { textColor: color, fontStyle: 'bold' } },
-        ];
-      });
-
-      let headerPageIndex = 0;
-      const tableStartY = 134;
-      autoTable(doc, {
-        head,
-        body,
-        startY: tableStartY,
-        margin: { left: margin, right: margin, top: tableStartY, bottom: 2 },
-        pageBreak: 'auto',
-        rowPageBreak: 'avoid',
-        theme: 'grid',
-        styles: { fontSize: 6.4, cellPadding: 1.1, textColor: [20, 20, 20], halign: 'center', valign: 'middle', lineWidth: 0.2, lineColor: [200, 200, 200], minCellHeight: 0 },
-        headStyles: { fillColor: [238, 242, 248], textColor: [30, 41, 59], fontStyle: 'bold', halign: 'center', valign: 'middle', lineWidth: 0.3, lineColor: [180, 180, 180], cellPadding: 1.2, fontSize: 6.2 },
-        showHead: 'everyPage',
-        columnStyles: {
-          0: { cellWidth: 22, halign: 'center' },
-          1: { cellWidth: 160, halign: 'left', overflow: 'linebreak' },
-          2: { cellWidth: 56, halign: 'center', overflow: 'ellipsize' },
-          3: { cellWidth: 30, halign: 'right' },
-          4: { cellWidth: 34, halign: 'right' },
-          5: { cellWidth: 34, halign: 'right' },
-          6: { cellWidth: 28, halign: 'center' },
-          7: { cellWidth: 44, halign: 'center', overflow: 'linebreak' },
-          8: { cellWidth: 32, halign: 'right' },
-          9: { cellWidth: 32, halign: 'right' },
-          10: { cellWidth: 32, halign: 'right' },
-          11: { cellWidth: 32, halign: 'right' },
-          12: { cellWidth: 38, halign: 'right' },
-          13: { cellWidth: 38, halign: 'right' },
-          14: { cellWidth: 38, halign: 'right' },
-          15: { cellWidth: 38, halign: 'right' },
-          16: { cellWidth: 38, halign: 'right' },
-          17: { cellWidth: 66, halign: 'center' },
-        },
-        willDrawPage: () => {
-          drawHeader(supplierInfo, prlNo, headerPageIndex === 0);
-        },
-        didDrawPage: () => {
-          headerPageIndex += 1;
-        },
-      });
-    }
-
-    doc.save(`${buildPrlDownloadBaseName(baseYear, monthKeyByIndex[baseMonthIndex])}.pdf`);
-  };
-
-  const handlePrlForecastPreview = async () => {
-    const selectedMonth = prlFilters.month || prlActiveMonthKey || monthKeyByIndex[new Date().getMonth()];
-    if (!selectedMonth) {
-      showToastMessage('Pilih bulan fokus terlebih dahulu.');
-      return;
     }
     try {
-      const params = new URLSearchParams();
-      params.set('year', String(prlFilters.year || currentYear));
-      params.set('month', selectedMonth);
-      if (prlFilters.supplier) params.set('supplier', prlFilters.supplier);
-      const report = await apiFetch(`/api/prl/forecast-preview?${params.toString()}`, {
-        timeoutMs: 60000,
+      const reports = [...groups.values()].sort((left, right) => left.supplier.code.localeCompare(right.supplier.code));
+      const documents = await apiFetch('/api/prl/documents', {
+        method: 'POST',
+        body: { year, month, suppliers: reports.map(({ supplier }) => supplier) },
+        suppressErrorToast: true,
       });
-      const rows = Array.isArray(report?.rows) ? report.rows : [];
-      if (rows.length === 0) {
-        showToastMessage('Data forecast belum tersedia untuk supplier/bulan ini.');
-        return;
-      }
-      const monthSlots = Array.isArray(report?.monthSlots) ? report.monthSlots : [];
-      const supplierName = String(report?.supplier?.name || prlFilters.supplier || 'All Supplier').trim();
-      const supplierCode = String(report?.supplier?.code || prlFilters.supplier || 'ALL').trim();
-      const documentNumber = String(report?.documentNumber || '').trim() || `PRL/${supplierCode}/VII/${String(prlFilters.year || currentYear).slice(-2)}/0001`;
-      const monthLabel = String(report?.monthLabel || prlMonthLabel(selectedMonth) || '').trim();
-      const printDateLabel = String(report?.printDate || new Date().toLocaleDateString('id-ID')).trim();
-      const selectedMonthSlot = monthSlots[1] || {
-        monthLabel,
-        workingDays: Number(report?.workingDays || getWorkingDays(selectedMonth, prlFilters.year || currentYear)),
-      };
-      const escapeHtml = (value) => String(value ?? '')
-        .replaceAll('&', '&amp;')
-        .replaceAll('<', '&lt;')
-        .replaceAll('>', '&gt;')
-        .replaceAll('"', '&quot;')
-        .replaceAll("'", '&#39;');
-      const formatCellNumber = (value, digits = 0) => {
-        const num = Number(value || 0);
-        if (!Number.isFinite(num)) return '0';
-        const fixed = num.toFixed(digits);
-        return digits > 0
-          ? fixed.replace(/\.?0+$/, '')
-          : String(Math.round(num));
-      };
-      const rowsHtml = rows.map((row, index) => `
-        <tr>
-          <td class="center">${index + 1}</td>
-          <td class="left">
-            <div class="part-code">${escapeHtml(row.partNo || row.itemCode || '-')}</div>
-            <div class="part-desc">${escapeHtml(row.description || '-')}</div>
-          </td>
-          <td class="center">${escapeHtml(formatModelCodes(masterModelsMap, resolveModelCodesFromMaster(row.model)) || row.model || '-')}</td>
-          <td class="center">${formatCellNumber(row.snp, 0)}</td>
-          <td class="center">${formatCellNumber(row.qtyDayMinusOne, 0)}</td>
-          <td class="center">${formatCellNumber(row.qtyDayCurrent, 0)}</td>
-          <td class="center">${escapeHtml(row.uom || '-')}</td>
-          <td class="center">${escapeHtml(row.typePack || '-')}</td>
-          <td class="center">${formatCellNumber(row.weekI, 0)}</td>
-          <td class="center">${formatCellNumber(row.weekII, 0)}</td>
-          <td class="center">${formatCellNumber(row.weekIII, 0)}</td>
-          <td class="center">${formatCellNumber(row.weekIV, 0)}</td>
-          <td class="center">${formatCellNumber(row.months?.nMinus1, 0)}</td>
-          <td class="center">${formatCellNumber(row.months?.n, 0)}</td>
-          <td class="center">${formatCellNumber(row.months?.nPlus1, 0)}</td>
-          <td class="center">${formatCellNumber(row.months?.nPlus2, 0)}</td>
-          <td class="center">${formatCellNumber(row.months?.nPlus3, 0)}</td>
-          <td class="center">${row.fluctuation === null || row.fluctuation === undefined ? '-' : `${formatCellNumber(row.fluctuation, 0)}%`}</td>
-        </tr>
-      `).join('');
-      const signatureBoxes = [
-        { title: 'CONFIRMATION', role: 'Supplier' },
-        { title: 'ACKNOWLEDGED', role: 'Div. Head PPIC' },
-        { title: 'APPROVED', role: 'Sec. Head MKT' },
-        { title: 'CHECKED', role: 'Sec. Head PPIC' },
-        { title: 'PREPARED', role: 'Staff PPIC' },
-      ].map((item) => `
-        <div class="sig-card">
-          <div class="sig-title">${item.title}</div>
-          <div class="sig-space">Nama &amp; Tanda Tangan</div>
-          <div class="sig-role">${item.role}</div>
-        </div>
-      `).join('');
-      const monthHeader = (slot) => `(${slot?.monthLabel || '-'})<br>(${formatCellNumber(slot?.workingDays || 0, 0)} HK)`;
-      const html = `
-        <!doctype html>
-        <html>
-        <head>
-          <meta charset="utf-8" />
-          <title>${escapeHtml(documentNumber)}</title>
-          <style>
-            @page { size: A4 landscape; margin: 5mm; }
-            html, body { margin: 0; padding: 0; font-family: Arial, Helvetica, sans-serif; color: #1f2937; }
-            body { background: #fff; }
-            .toolbar { display: flex; justify-content: flex-end; gap: 8px; padding: 10px 12px 0; }
-            .btn { border: 1px solid #94a3b8; background: #fff; color: #0f172a; padding: 8px 12px; border-radius: 6px; font-size: 12px; cursor: pointer; }
-            .btn.primary { background: #0f172a; color: #fff; border-color: #0f172a; }
-            .page { padding: 4px 6px 8px; }
-            .header { display: grid; grid-template-columns: 1.55fr 0.68fr 1.77fr; gap: 6px; align-items: start; }
-            .brand { display: flex; gap: 8px; align-items: flex-start; }
-            .brand img { width: 48px; height: 48px; object-fit: contain; }
-            .brand-text { font-size: 11px; line-height: 1.05; }
-            .brand-title { font-size: 15px; font-weight: 700; margin-bottom: 1px; letter-spacing: 0.2px; }
-            .brand-sub { font-size: 9px; color: #334155; line-height: 1.05; }
-            .doc-box { border: 1px solid #7c8796; width: 156px; margin: 0 auto; text-align: center; }
-            .doc-box .label { background: #6b7280; color: #fff; font-size: 9px; padding: 4px 6px; font-weight: 700; }
-            .doc-box .value { padding: 10px 6px; font-size: 13px; font-weight: 700; line-height: 1.15; }
-            .signatures { display: grid; grid-template-columns: repeat(5, 1fr); gap: 3px; align-items: stretch; }
-            .sig-card { border: 1px solid #8b929b; min-height: 46px; }
-            .sig-title { background: #eef2f7; font-size: 8px; font-weight: 700; text-align: center; padding: 3px 2px; border-bottom: 1px solid #8b929b; }
-            .sig-space { min-height: 22px; display: flex; align-items: center; justify-content: center; font-size: 6px; color: #6b7280; padding: 1px 2px; text-align: center; }
-            .sig-role { font-size: 7px; text-align: center; padding: 1px 2px 3px; color: #374151; }
-            .meta { display: flex; justify-content: space-between; margin: 6px 0 5px; font-size: 9px; line-height: 1.2; }
-            .meta-left div { margin-bottom: 1px; }
-            .meta-right { text-align: right; }
-            .separator { border-top: 1px solid #cbd5e1; margin: 5px 0 6px; }
-            table { width: 100%; border-collapse: collapse; table-layout: fixed; }
-            th, td { border: 1px solid #c8d0da; padding: 2px 3px; font-size: 7px; vertical-align: middle; }
-            th { background: #eef2f7; font-size: 7px; font-weight: 700; text-align: center; line-height: 1.05; }
-            td.center { text-align: center; }
-            td.left { text-align: left; }
-            .part-code { font-weight: 700; font-size: 7px; line-height: 1.05; }
-            .part-desc { font-size: 6px; color: #374151; margin-top: 1px; line-height: 1.05; }
-            .foot { margin-top: 5px; font-size: 7px; color: #6b7280; display: flex; justify-content: space-between; }
-            .hidden-print { }
-            @media print {
-              .toolbar, .hidden-print { display: none !important; }
-              body { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-              .page { padding: 0; }
-            }
-          </style>
-        </head>
-        <body>
-          <div class="toolbar hidden-print">
-            <button class="btn primary" id="printBtn">Cetak Dokumen</button>
-            <button class="btn" id="closeBtn">Tutup</button>
-          </div>
-          <div class="page">
-            <div class="header">
-              <div class="brand">
-                <img src="${logoPrl || logoMatra}" alt="Logo PT Matra Roda Piranti" />
-                <div class="brand-text">
-                  <div class="brand-title">PT. MATRA RODA PIRANTI</div>
-                  <div class="brand-sub">PRODUCTION CONTROL DEPARTMENT</div>
-                  <div class="brand-sub">PART PROCUREMENT &amp; LOGISTIC DEPARTMENT</div>
-                  <div style="margin-top:6px;font-size:10px;line-height:1.25;">
-                    <div><strong>FORECAST ORDER</strong></div>
-                    <div>MONTH : ${escapeHtml(monthLabel)}</div>
-                    <div>SUPPLIER : ${escapeHtml(supplierName)}</div>
-                    <div>CODE : ${escapeHtml(supplierCode)}</div>
-                  </div>
-                </div>
-              </div>
-              <div class="doc-box">
-                <div class="label">#PRL NUMBER</div>
-                <div class="value">${escapeHtml(documentNumber)}</div>
-              </div>
-              <div class="signatures">${signatureBoxes}</div>
-            </div>
-            <div class="meta">
-              <div class="meta-left">
-                <div><strong>Working Days:</strong> ${formatCellNumber(selectedMonthSlot.workingDays || report?.workingDays || 0, 0)} HK</div>
-                <div><strong>Month Focus:</strong> ${escapeHtml(monthLabel)}</div>
-                <div><strong>Document No:</strong> ${escapeHtml(documentNumber)}</div>
-              </div>
-              <div class="meta-right">
-                <div>PRINT DATE : ${escapeHtml(printDateLabel)}</div>
-                <div>Total Item : ${rows.length}</div>
-              </div>
-            </div>
-            <div class="separator"></div>
-            <table>
-              <thead>
-                <tr>
-                  <th rowspan="2" style="width:20px;">No</th>
-                  <th rowspan="2" style="width:168px;">Part No / Deskripsi</th>
-                  <th rowspan="2" style="width:48px;">Model</th>
-                  <th rowspan="2" style="width:26px;">SNP</th>
-                  <th colspan="2" style="width:70px;">QTY/DAY</th>
-                  <th rowspan="2" style="width:26px;">UOM</th>
-                  <th rowspan="2" style="width:50px;">Type Pack</th>
-                  <th colspan="4" style="width:120px;">QTY/WEEK</th>
-                  <th rowspan="2" style="width:36px;">N-1<br>${escapeHtml(monthSlots[0]?.monthLabel || '-')}<br>(${formatCellNumber(monthSlots[0]?.workingDays || 0, 0)} HK)</th>
-                  <th rowspan="2" style="width:36px;">N<br>${escapeHtml(monthSlots[1]?.monthLabel || '-')}<br>(${formatCellNumber(monthSlots[1]?.workingDays || 0, 0)} HK)</th>
-                  <th rowspan="2" style="width:36px;">N+1<br>${escapeHtml(monthSlots[2]?.monthLabel || '-')}<br>(${formatCellNumber(monthSlots[2]?.workingDays || 0, 0)} HK)</th>
-                  <th rowspan="2" style="width:36px;">N+2<br>${escapeHtml(monthSlots[3]?.monthLabel || '-')}<br>(${formatCellNumber(monthSlots[3]?.workingDays || 0, 0)} HK)</th>
-                  <th rowspan="2" style="width:36px;">N+3<br>${escapeHtml(monthSlots[4]?.monthLabel || '-')}<br>(${formatCellNumber(monthSlots[4]?.workingDays || 0, 0)} HK)</th>
-                  <th rowspan="2" style="width:34px;">Fluctuation<br>(N-1 &gt; N)</th>
-                </tr>
-                <tr>
-                  <th style="width:26px;">N-1</th>
-                  <th style="width:26px;">N</th>
-                  <th style="width:28px;">I</th>
-                  <th style="width:28px;">II</th>
-                  <th style="width:28px;">III</th>
-                  <th style="width:28px;">IV</th>
-                </tr>
-              </thead>
-              <tbody>
-                ${rowsHtml}
-              </tbody>
-            </table>
-            <div class="foot">
-              <div>Dokumen ini dapat dicetak langsung melalui tombol Cetak Dokumen.</div>
-              <div>Preview forecast supplier ${escapeHtml(supplierCode)}</div>
-            </div>
-          </div>
-          <script>
-            const printBtn = document.getElementById('printBtn');
-            const closeBtn = document.getElementById('closeBtn');
-            printBtn?.addEventListener('click', () => window.print());
-            closeBtn?.addEventListener('click', () => window.close());
-          </script>
-        </body>
-        </html>
-      `;
-      const previewWindow = window.open('', '_blank', 'noopener,noreferrer,width=1600,height=1000');
-      if (!previewWindow) {
-        showToastMessage('Popup preview diblokir browser.');
-        return;
-      }
-      previewWindow.document.open();
-      previewWindow.document.write(html);
-      previewWindow.document.close();
-      previewWindow.focus();
+      const pdf = await buildPrlPdf(reports.map((report) => ({
+        ...report,
+        ...documents[report.supplier.code],
+        monthSlots,
+        monthLabel: monthSlots[1].monthLabel,
+        workingDays: monthSlots[1].workingDays,
+        printDate: new Date().toISOString(),
+      })), { logoUrl: logoPrl || logoMatra });
+      pdf.save(`${buildPrlDownloadBaseName(year, month)}.pdf`);
     } catch (error) {
-      showToastMessage(`Gagal menyiapkan preview forecast: ${error.message || 'Unknown error'}`);
+      showToastMessage(`Gagal menyiapkan PDF PRL: ${error.message}`);
     }
   };
 
@@ -5837,11 +5563,18 @@ const Dashboard = ({ onLogout, token, user }) => {
     setPrlImportHistoryLoading(true);
     setPrlImportHistoryError('');
     try {
-      const data = await apiFetch('/api/prl/imports?limit=25');
+      let data;
+      try {
+        data = await apiFetch('/api/prl/history?limit=100', { suppressErrorToast: true });
+      } catch (error) {
+        if (error?.status !== 404) throw error;
+        data = await apiFetch('/api/prl/imports?limit=100', { suppressErrorToast: true });
+        setPrlImportHistoryError('Server ini masih menampilkan riwayat upload saja. Riwayat rilis dan forecast tersedia setelah server diperbarui.');
+      }
       setPrlImportHistoryRows(Array.isArray(data) ? data : []);
     } catch (error) {
       setPrlImportHistoryRows([]);
-      setPrlImportHistoryError(error?.message || 'Gagal memuat riwayat import PRL.');
+      setPrlImportHistoryError(error?.message || 'Gagal memuat riwayat PRL.');
     } finally {
       setPrlImportHistoryLoading(false);
     }
@@ -5955,6 +5688,7 @@ const Dashboard = ({ onLogout, token, user }) => {
       showToastMessage(summary.message);
     } catch (error) {
       showToastMessage(`Import PRL gagal: ${error.message || 'Unknown error'}`);
+      void fetchPrlImportHistory();
     }
     event.target.value = '';
   };
@@ -5985,30 +5719,178 @@ const Dashboard = ({ onLogout, token, user }) => {
       showToastMessage('Pilih bulan terlebih dahulu.');
       return;
     }
+    if (prlReleaseLoading) return;
+    setPrlReleaseLoading(true);
+    setPrlReleaseSummary(null);
+    const releaseStartedAt = Date.now();
+    const releaseYear = Number(prlFilters.year) || currentYear;
+    const releaseMonth = prlFilters.month;
+    const releasePeriod = `${prlMonthLabel(releaseMonth)} ${releaseYear}`;
+    const buildConfirmedReleaseSummary = (result) => {
+      const failedRows = Array.isArray(result?.failedRows) ? result.failedRows : [];
+      const released = Number(result?.newlyReleased ?? result?.updated ?? 0);
+      const replaced = Number(result?.replaced || 0);
+      const summaryParts = [
+        `${released} item baru dirilis`,
+        `${replaced} rilis lama diganti`,
+        `${failedRows.length} gagal`,
+      ];
+      if (Number(result?.zeroQtyReleased || 0) > 0) summaryParts.push(`${result.zeroQtyReleased} qty 0`);
+      const kanbanWarnings = Array.isArray(result?.kanbanWarnings) ? result.kanbanWarnings : [];
+      return {
+        summary: {
+          open: true,
+          confirmed: true,
+          processing: false,
+          period: releasePeriod,
+          total: Number(result?.eligible || 0),
+          released,
+          replaced,
+          failed: failedRows.length,
+          zeroQtyReleased: Number(result?.zeroQtyReleased || 0),
+          releasedAt: result?.releasedAt || null,
+          failedRows,
+          kanbanError: result?.kanbanError || '',
+          kanbanWarnings,
+          message: `Rilis PRL selesai: ${summaryParts.join(', ')}.`,
+        },
+        summaryParts,
+        kanbanWarnings,
+      };
+    };
+    const refreshAfterConfirmedRelease = async () => {
+      await fetchPrlRows(releaseYear);
+      await fetchMasterReferences();
+      await fetchKanbanSettings({ silent: true });
+    };
     try {
       const payload = {
-        year: Number(prlFilters.year) || currentYear,
-        month: prlFilters.month,
+        year: releaseYear,
+        month: releaseMonth,
       };
       const result = await apiFetch('/api/prl/release', {
         method: 'POST',
         body: JSON.stringify(payload),
+        suppressErrorToast: true,
+        timeoutMs: 180000,
       });
-      await fetchPrlRows(prlFilters.year);
-      await fetchMasterReferences();
-      await fetchKanbanSettings({ silent: true });
-      const parts = [`${result.updated || 0} item aktif`];
-      if (Number(result.zeroQtyReleased || 0) > 0) parts.push(`${result.zeroQtyReleased} qty 0 ikut aktif`);
+      const { summary, summaryParts, kanbanWarnings } = buildConfirmedReleaseSummary(result);
+      setPrlReleaseSummary(summary);
+      try {
+        await refreshAfterConfirmedRelease();
+      } catch (refreshError) {
+        showToastMessage(`Rilis berhasil, tetapi refresh data belum selesai: ${refreshError.message || 'coba muat ulang halaman'}.`);
+      }
+      const parts = [...summaryParts];
       if (Number(result.autoDraftReleased || 0) > 0) parts.push(`${result.autoDraftReleased} auto draft diproses`);
-      if (Number(result.alreadyActive || 0) > 0) parts.push(`${result.alreadyActive} sudah aktif`);
       if (Number(result.kanbanCalculated || 0) > 0) parts.push(`${result.kanbanCalculated} kanban dihitung ulang`);
       if (Number(result.seasonalActivated || 0) > 0) parts.push(`${result.seasonalActivated} master item aktif seasonal`);
       if (Number(result.workingDays || 0) > 0) parts.push(`${result.workingDays} hari kerja`);
+      if (result.kanbanError) parts.push('sebagian kalkulasi Kanban gagal, lihat ringkasan');
+      if (kanbanWarnings.length > 0) parts.push(`${kanbanWarnings.length} siklus BOM dilewati saat kalkulasi Kanban`);
       showToastMessage(
-        `Rilis Kanban ${prlMonthLabel(prlFilters.month)} ${prlFilters.year}: ${parts.join(', ')}.`,
+        `Rilis Kanban ${releasePeriod}: ${parts.join(', ')}.`,
       );
     } catch (error) {
-      showToastMessage(`Gagal rilis kanban: ${error.message || 'Unknown error'}`);
+      const errorMessage = error.message || 'Unknown error';
+      if (error?.code === 'API_TIMEOUT') {
+        let matchingHistory = null;
+        try {
+          const historyRows = await apiFetch('/api/prl/history?limit=20', {
+            suppressErrorToast: true,
+            timeoutMs: 30000,
+          });
+          matchingHistory = (Array.isArray(historyRows) ? historyRows : []).find((row) => {
+            const createdAt = new Date(row?.created_at || row?.createdAt || 0).getTime();
+            return row?.operation === 'release'
+              && Number(row?.period_year ?? row?.periodYear) === releaseYear
+              && String((row?.period_month ?? row?.periodMonth) || '').toLowerCase() === releaseMonth
+              && Number.isFinite(createdAt)
+              && createdAt >= releaseStartedAt - 5000;
+          }) || null;
+        } catch {
+          matchingHistory = null;
+        }
+        const historyResult = matchingHistory?.result_summary || matchingHistory?.resultSummary || null;
+        if (historyResult && ['success', 'partial'].includes(String(matchingHistory?.status || historyResult?.status || '').toLowerCase())) {
+          const { summary } = buildConfirmedReleaseSummary(historyResult);
+          setPrlReleaseSummary({
+            ...summary,
+            message: `${summary.message} Hasil dikonfirmasi dari histori server setelah koneksi menunggu terlalu lama.`,
+          });
+          try {
+            await refreshAfterConfirmedRelease();
+          } catch {
+            // Status rilis sudah dikonfirmasi oleh server; kegagalan refresh tidak boleh mengubahnya menjadi gagal.
+          }
+          showToastMessage(`Rilis PRL ${releasePeriod} berhasil dan telah dikonfirmasi dari histori server.`);
+          return;
+        }
+        if (matchingHistory?.status === 'failed') {
+          const confirmedError = matchingHistory?.error_message || matchingHistory?.errorMessage || 'Proses rilis gagal di server.';
+          setPrlReleaseSummary({
+            open: true,
+            confirmed: false,
+            processing: false,
+            period: releasePeriod,
+            total: null,
+            released: null,
+            replaced: null,
+            failed: null,
+            zeroQtyReleased: 0,
+            releasedAt: null,
+            failedRows: [{ itemCode: 'Proses rilis', reason: confirmedError }],
+            kanbanError: '',
+            kanbanWarnings: [],
+            message: 'Server mengonfirmasi bahwa proses rilis gagal.',
+          });
+          showToastMessage(`Rilis PRL gagal: ${confirmedError}.`);
+          return;
+        }
+        setPrlReleaseSummary({
+          open: true,
+          confirmed: false,
+          processing: true,
+          period: releasePeriod,
+          total: null,
+          released: null,
+          replaced: null,
+          failed: null,
+          zeroQtyReleased: 0,
+          releasedAt: null,
+          failedRows: [],
+          kanbanError: '',
+          kanbanWarnings: [],
+          message: 'Waktu tunggu koneksi habis, tetapi server belum mengonfirmasi gagal. Proses mungkin masih berjalan; periksa Histori PRL sebelum mencoba ulang.',
+        });
+        showToastMessage(`Rilis PRL ${releasePeriod} masih menunggu konfirmasi server. Jangan ulangi rilis sebelum memeriksa histori.`);
+        return;
+      }
+      setPrlReleaseSummary({
+        open: true,
+        confirmed: false,
+        processing: false,
+        period: releasePeriod,
+        total: null,
+        released: null,
+        replaced: null,
+        failed: null,
+        zeroQtyReleased: 0,
+        releasedAt: null,
+        failedRows: [{ itemCode: 'Proses rilis', reason: errorMessage }],
+        kanbanError: '',
+        kanbanWarnings: [],
+        downloadError: {
+          message: errorMessage,
+          status: error.status || null,
+          response: error.response || null,
+        },
+        message: 'Server gagal mengonfirmasi proses rilis. Lihat detail penyebab di bawah.',
+      });
+      showToastMessage(`Gagal rilis kanban: ${errorMessage}.`);
+    } finally {
+      setPrlReleaseLoading(false);
+      void fetchPrlImportHistory();
     }
   };
 
@@ -6407,6 +6289,8 @@ const Dashboard = ({ onLogout, token, user }) => {
       id: '',
       name: '',
       type: 'Supplier',
+      supplyCategory: '',
+      sspCustomerId: '',
       role: 'Delivery Note',
       email: '',
       leadTimeDays: '',
@@ -6666,6 +6550,10 @@ const Dashboard = ({ onLogout, token, user }) => {
       alert('Vendor ID, Name, Type wajib diisi.');
       return;
     }
+    if (vendorForm.supplyCategory === 'SSP' && !vendorForm.sspCustomerId) {
+      showToastMessage('Customer wajib dipilih untuk kategori SSP.', '', null, 'error');
+      return;
+    }
     const invalidEmails = parseEmailRecipientsText(vendorForm.email).filter((email) => !isValidEmailRecipient(email));
     if (invalidEmails.length > 0) {
       showToastMessage(`Format email supplier tidak valid: ${invalidEmails.join(', ')}`, '', null, 'warning');
@@ -6902,11 +6790,15 @@ const Dashboard = ({ onLogout, token, user }) => {
       alert('Code dan Name wajib diisi.');
       return;
     }
-    const payload = { ...packingForm };
-    if (editingPackingCode) {
-      await apiFetch(`/api/master/packings/${editingPackingCode}`, { method: 'PUT', body: JSON.stringify(payload) });
-    } else {
-      await apiFetch('/api/master/packings', { method: 'POST', body: JSON.stringify(payload) });
+    const path = editingPackingCode ? `/api/master/packings/${encodeURIComponent(editingPackingCode)}` : '/api/master/packings';
+    try {
+      await apiFetch(path, {
+        method: editingPackingCode ? 'PUT' : 'POST',
+        body: JSON.stringify(packingForm),
+      });
+    } catch (error) {
+      showToastMessage(error.message || 'Packing gagal disimpan.', '', null, 'error');
+      return;
     }
     resetMasterForms();
     setMasterFormVisible((prev) => ({ ...prev, packing: false }));
@@ -7867,6 +7759,8 @@ ${describeKanbanSelectionIssues(selectedRows, { mode: 'approve' })}`);
       id: vendor.id,
       name: vendor.name,
       type: vendor.type || 'Supplier',
+      supplyCategory: vendor.supply_category || '',
+      sspCustomerId: vendor.ssp_customer_id || '',
       role: vendor.role || 'Delivery Note',
       email: vendor.email || '',
       leadTimeDays: String(vendor.lead_time_days ?? ''),
@@ -11192,7 +11086,7 @@ ${describeKanbanSelectionIssues(selectedRows, { mode: 'dn' })}`);
     )).map((row) => ({
       PO: row.poNumber,
       'Tanggal PO': row.poDate || '-',
-      Supplier: [row.supplierCode, row.supplierName].filter(Boolean).join(' - ') || '-',
+      Supplier: String(row.supplierCode || '').trim() || '-',
       Status: row.status,
       Line: row.lineNo,
       Item: row.itemCode,
@@ -11588,77 +11482,30 @@ ${describeKanbanSelectionIssues(selectedRows, { mode: 'dn' })}`);
   };
 
   const handleExportQualityObjectivesExcel = async () => {
+    const sps = qualityObjectivesData?.sps;
+    if (!sps?.units?.length) return;
     const XLSX = await ensureXlsx();
     if (!XLSX) return;
-    const sps = qualityObjectivesData?.sps || {};
-    const spsMonths = Array.isArray(sps.months) ? sps.months : [];
-    const yearLabel = sps.year || qualityObjectivesYear || new Date().getFullYear();
-    const supplierLabel = sps.supplier || qualityObjectivesSupplier || 'ALL';
-    if (spsMonths.length > 0) {
-      const monthHeaders = spsMonths.map((month) => month.label || month.key || '');
-      const rows = [
-        ['SPS', ...monthHeaders, 'AVG'],
-        ['Total Incoming (Pcs)', ...spsMonths.map((month) => month.hasData ? Number(month.incomingQty || 0) : ''), Number(sps.avgIncoming || 0)],
-        ['Total DN Order (Pcs)', ...spsMonths.map((month) => month.hasData ? Number(month.dnOrderQty || 0) : ''), Number(sps.avgDnOrder || 0)],
-        ['%', ...spsMonths.map((month) => month.hasData ? `${Math.round(Number(month.percent || 0))}%` : ''), sps.avgStatus ? `${Math.round(Number(sps.avgPercent || 0))}%` : ''],
-        ['Hasil 100% +-20%', ...spsMonths.map((month) => month.status || ''), sps.avgStatus || ''],
-      ];
-      const ws = XLSX.utils.aoa_to_sheet([
-        [`SASARAN MUTU PPIC TAHUN ${yearLabel}`],
-        [`Supplier: ${supplierLabel}`],
-        [],
-        ...rows,
-      ]);
-      const wb = XLSX.utils.book_new();
-      XLSX.utils.book_append_sheet(wb, ws, 'Sasaran Mutu');
-      XLSX.writeFile(wb, `Sasaran_Mutu_PPIC_${yearLabel}_${supplierLabel || 'ALL'}_${new Date().toISOString().split('T')[0]}.xlsx`);
-      return;
-    }
-    const periodLabel = qualityObjectivesData?.period?.label || qualityObjectivesMonth || '';
-    const sheets = [
-      {
-        name: 'Inbound vs Incoming',
-        rows: (qualityObjectivesData.inboundSchedule || []).map((row, idx) => ({
-          No: idx + 1,
-          Supplier: row.name,
-          Period: row.period,
-          'Plan Qty': row.planQty,
-          'Actual Qty': row.actualQty,
-          'Achievement %': row.percent,
-          Status: row.status,
-        })),
-      },
-      {
-        name: 'DN vs RN',
-        rows: (qualityObjectivesData.dnVsRn || []).map((row, idx) => ({
-          No: idx + 1,
-          Supplier: row.name,
-          Period: row.period,
-          'Doc Qty': row.planQty,
-          'Actual Qty': row.actualQty,
-          'Achievement %': row.percent,
-          Status: row.status,
-        })),
-      },
-      {
-        name: 'Delivery vs PRL',
-        rows: (qualityObjectivesData.deliveryVsPrl || []).map((row, idx) => ({
-          No: idx + 1,
-          Customer: row.name,
-          Period: row.period,
-          'Plan Qty': row.planQty,
-          'Actual Qty': row.actualQty,
-          'Achievement %': row.percent,
-          Status: row.status,
-        })),
-      },
-    ];
+    const supplierLabel = sps.supplier || 'Semua Supplier';
     const wb = XLSX.utils.book_new();
-    sheets.forEach((sheet) => {
-      const ws = XLSX.utils.json_to_sheet(sheet.rows.length > 0 ? sheet.rows : [{ Info: 'Tidak ada data' }]);
-      XLSX.utils.book_append_sheet(wb, ws, sheet.name);
-    });
-    XLSX.writeFile(wb, `Sasaran_Mutu_${periodLabel || new Date().toISOString().split('T')[0]}.xlsx`);
+    const formatPercent = (value) => `${Number(value || 0).toLocaleString('id-ID', { maximumFractionDigits: 1 })}%`;
+    for (const [index, report] of sps.units.entries()) {
+      const { unit, months, avgIncoming, avgPoOrder, avgPercent, avgStatus } = report;
+      const unitSuffix = unit ? ` (${unit})` : '';
+      const ws = XLSX.utils.aoa_to_sheet([
+        [`SASARAN MUTU PPIC TAHUN ${sps.year} - ${unit || 'Satuan belum diisi'}`],
+        [`Supplier: ${supplierLabel}`],
+        ['Periode mengikuti tanggal PO. Persentase = Incoming RN terkait PO / Qty PO per satuan.'],
+        [supplierLabel, ...months.map((month) => month.label), 'AVG'],
+        [`Incoming RN${unitSuffix}`, ...months.map((month) => month.hasData ? month.incomingQty : ''), avgStatus ? avgIncoming : ''],
+        [`Total Qty PO${unitSuffix}`, ...months.map((month) => month.hasData ? month.poOrderQty : ''), avgStatus ? avgPoOrder : ''],
+        ['%', ...months.map((month) => month.hasData ? formatPercent(month.percent) : ''), avgStatus ? formatPercent(avgPercent) : ''],
+        ['Hasil 100% +-20%', ...months.map((month) => month.status || ''), avgStatus || ''],
+      ]);
+      const sheetName = ['PCS', 'KG'].includes(unit) ? unit : `Satuan ${index + 1}`;
+      XLSX.utils.book_append_sheet(wb, ws, sheetName);
+    }
+    XLSX.writeFile(wb, `Sasaran_Mutu_PPIC_${sps.year}_${supplierLabel}_${new Date().toISOString().split('T')[0]}.xlsx`);
   };
 
   const handlePrintQualityObjectives = () => {
@@ -11993,15 +11840,9 @@ ${describeKanbanSelectionIssues(selectedRows, { mode: 'dn' })}`);
     fetchItems({ silent: dataCacheRef.current.itemsLoaded });
     fetchKanbanRequests({ silent: dataCacheRef.current.kanbanRequestsLoaded });
     if (canViewPrl) {
-      fetchPrlRows(prlFilters.year, { silent: dataCacheRef.current.prlLoadedYear === `${prlFilters.year || currentYear}:${prlFilters.supplier || 'all'}` });
+      fetchPrlRows(prlFilters.year, { silent: dataCacheRef.current.prlLoadedYear === `${prlFilters.year || currentYear}:${prlFilters.supplier || 'all'}:${prlActiveMonthKey}` });
     }
   }, [mainTab, canViewPrl]);
-
-  useEffect(() => {
-    if (mainTab !== 'prl') return;
-    if (!canViewPrl) return;
-    fetchPrlImportHistory();
-  }, [mainTab, canViewPrl, fetchPrlImportHistory]);
 
   useEffect(() => {
     if (!['dashboard', 'dash-prl', 'dash-kanban', 'dash-inventory', 'dash-schedule'].includes(mainTab)) return;
@@ -12061,7 +11902,7 @@ ${describeKanbanSelectionIssues(selectedRows, { mode: 'dn' })}`);
       setMainTab('quality');
       return;
     }
-    if (user.role === 'supplier' && mainTab !== 'supplier') {
+    if (user.role === 'supplier' && !['supplier', 'logistics'].includes(mainTab)) {
       setMainTab('supplier');
     }
     if (user.role !== 'supplier' && mainTab === 'supplier') {
@@ -12491,7 +12332,7 @@ ${describeKanbanSelectionIssues(selectedRows, { mode: 'dn' })}`);
     });
   }, [kanbanSettings, kanbanSearch, kanbanCategoryFilter, masterCategories, masterItemsByCode]);
 
-  const kanbanCardPayloads = useMemo(() => {
+  const allKanbanCardPayloads = useMemo(() => {
     if (!showKanbanCardModal || !kanbanCardPreviewReady) return [];
     const payloads = [];
     const normalizeRoutingSource = (value) => {
@@ -12599,6 +12440,7 @@ ${describeKanbanSelectionIssues(selectedRows, { mode: 'dn' })}`);
         ? customerRows.map((customer) => customer.customerId).filter(Boolean).join(', ')
         : '';
       const itemName = row.item_name || masterItem?.name || row.item_code || '';
+      const partNo = masterItem?.part_no || masterItem?.partNo || '';
       const sidNumber = row.item_code || '';
       const itemImageUrl = masterItem?.image_thumb_url || masterItem?.imageThumbUrl || masterItem?.image_url || masterItem?.imageUrl || '';
       const qtyBox = lotQty || row.min_qty || '';
@@ -12647,6 +12489,7 @@ ${describeKanbanSelectionIssues(selectedRows, { mode: 'dn' })}`);
         supplierName,
         customerCode,
         itemName,
+        partNo,
         itemImageUrl,
           sidNumber,
           qtyBox,
@@ -12697,6 +12540,16 @@ ${describeKanbanSelectionIssues(selectedRows, { mode: 'dn' })}`);
   ]);
 
   const kanbanCardPageSize = 4;
+  const kanbanCardMaxPrintPages = 25;
+  const kanbanCardLineOptions = useMemo(() => (
+    Array.from(new Set(allKanbanCardPayloads.map((payload) => payload.progressLine || '-')))
+      .sort((a, b) => a.localeCompare(b, 'id-ID'))
+  ), [allKanbanCardPayloads]);
+  const kanbanCardPayloads = useMemo(() => (
+    kanbanCardLineFilter === 'all'
+      ? allKanbanCardPayloads
+      : allKanbanCardPayloads.filter((payload) => (payload.progressLine || '-') === kanbanCardLineFilter)
+  ), [allKanbanCardPayloads, kanbanCardLineFilter]);
   const kanbanCardPageCount = useMemo(
     () => Math.max(1, Math.ceil(kanbanCardPayloads.length / kanbanCardPageSize)),
     [kanbanCardPayloads.length],
@@ -12723,10 +12576,15 @@ ${describeKanbanSelectionIssues(selectedRows, { mode: 'dn' })}`);
     setKanbanCardPreviewPageIndex((prev) => Math.min(prev, Math.max(kanbanCardPageCount - 1, 0)));
   }, [showKanbanCardModal, kanbanCardPageCount]);
 
+  useEffect(() => {
+    if (!showKanbanCardModal) return;
+    setKanbanCardPreviewPageIndex(0);
+    setKanbanCardPrintStartPage(1);
+    setKanbanCardPrintEndPage(Math.min(kanbanCardPageCount, kanbanCardMaxPrintPages));
+    setKanbanCardPrintReady(false);
+  }, [showKanbanCardModal, kanbanCardLineFilter, kanbanCardPageCount]);
+
   const renderKanbanCard = (payload) => {
-    const supplierLabel = payload.supplierName && payload.supplierName !== payload.supplier
-      ? `${payload.supplier} - ${payload.supplierName}`
-      : payload.supplier || '-';
     const qtyLabel = `${formatNumber0(payload.qtyBox || 0)}${payload.itemUnit ? ` ${payload.itemUnit}` : ''}`;
     const totalLabel = `${formatNumber0(payload.plannedQty || 0)}${payload.itemUnit ? ` ${payload.itemUnit}` : ''}`;
     const headerThemeMap = {
@@ -12764,7 +12622,7 @@ ${describeKanbanSelectionIssues(selectedRows, { mode: 'dn' })}`);
                 </div>
                 <div className="grid grid-cols-[1fr_29mm_24mm]">
                   <div className="border-r border-slate-500 p-1">
-                    <div className="text-[8px] uppercase text-slate-500">Part Number / Unique</div>
+                    <div className="text-[8px] uppercase text-slate-500">Item Code / Unique</div>
                     <div className="text-[14px] font-bold leading-tight">{payload.sidNumber}</div>
                   </div>
                   <div className="border-r border-slate-500 p-1">
@@ -12815,8 +12673,8 @@ ${describeKanbanSelectionIssues(selectedRows, { mode: 'dn' })}`);
                   style={{ gridTemplateColumns: payload.customerCode ? '1.2fr 0.7fr 0.9fr' : '1fr 1fr' }}
                 >
                   <div className="border-r border-slate-500 p-1">
-                    <div className="text-[8px] uppercase text-slate-500">Supplier</div>
-                    <div className="text-[10px] font-bold leading-tight">{supplierLabel}</div>
+                    <div className="text-[8px] uppercase text-slate-500">Part No</div>
+                    <div className="text-[10px] font-bold leading-tight break-all">{payload.partNo || '-'}</div>
                   </div>
                   {payload.customerCode && (
                     <div className="border-r border-slate-500 p-1">
@@ -12831,7 +12689,7 @@ ${describeKanbanSelectionIssues(selectedRows, { mode: 'dn' })}`);
                 </div>
                 <div className="grid grid-cols-3">
                   <div className="border-r border-slate-500 p-1">
-                    <div className="text-[8px] uppercase text-slate-500">Total Plan</div>
+                    <div className="text-[8px] uppercase text-slate-500">Total Qty Kartu</div>
                     <div className="text-[10px] font-bold">{totalLabel}</div>
                   </div>
                   <div className="border-r border-slate-500 p-1">
@@ -12909,13 +12767,30 @@ ${describeKanbanSelectionIssues(selectedRows, { mode: 'dn' })}`);
 
   const kanbanPrintPages = useMemo(() => {
     if (!showKanbanCardModal || !kanbanCardPrintReady) return [];
+    const rawStartPage = kanbanCardPrintMode === 'current'
+      ? kanbanCardPreviewPageIndex + 1
+      : Number(kanbanCardPrintStartPage);
+    const rawEndPage = kanbanCardPrintMode === 'current'
+      ? kanbanCardPreviewPageIndex + 1
+      : Number(kanbanCardPrintEndPage);
+    const startPage = Math.max(1, Math.min(kanbanCardPageCount, rawStartPage || 1));
+    const endPage = Math.max(startPage, Math.min(kanbanCardPageCount, rawEndPage || startPage));
     const pages = [];
-    for (let i = 0; i < kanbanCardPayloads.length; i += kanbanCardPageSize) {
+    for (let i = (startPage - 1) * kanbanCardPageSize; i < endPage * kanbanCardPageSize; i += kanbanCardPageSize) {
       const slice = kanbanCardPayloads.slice(i, i + kanbanCardPageSize);
-      pages.push(renderKanbanCardPage(slice, `page-${i}`));
+      if (slice.length > 0) pages.push(renderKanbanCardPage(slice, `page-${i}`));
     }
     return pages;
-  }, [showKanbanCardModal, kanbanCardPrintReady, kanbanCardPayloads]);
+  }, [
+    showKanbanCardModal,
+    kanbanCardPrintReady,
+    kanbanCardPrintMode,
+    kanbanCardPreviewPageIndex,
+    kanbanCardPrintStartPage,
+    kanbanCardPrintEndPage,
+    kanbanCardPageCount,
+    kanbanCardPayloads,
+  ]);
 
   const kanbanPreviewPageCards = useMemo(() => {
     if (!showKanbanCardModal || !kanbanCardPreviewReady || kanbanCardPayloads.length === 0) return [];
@@ -12925,6 +12800,18 @@ ${describeKanbanSelectionIssues(selectedRows, { mode: 'dn' })}`);
 
   const handleKanbanCardPrint = () => {
     if (!showKanbanCardModal || !kanbanCardPreviewReady || kanbanCardPayloads.length === 0) return;
+    if (kanbanCardPrintMode === 'range') {
+      const startPage = Number(kanbanCardPrintStartPage);
+      const endPage = Number(kanbanCardPrintEndPage);
+      if (!Number.isInteger(startPage) || !Number.isInteger(endPage) || startPage < 1 || endPage < startPage || endPage > kanbanCardPageCount) {
+        showToastMessage(`Rentang halaman harus antara 1 dan ${kanbanCardPageCount}.`, '', null, 'error');
+        return;
+      }
+      if (endPage - startPage + 1 > kanbanCardMaxPrintPages) {
+        showToastMessage(`Maksimal ${kanbanCardMaxPrintPages} halaman per sekali print agar browser tidak macet.`, '', null, 'error');
+        return;
+      }
+    }
     setKanbanCardPrintReady(true);
     window.requestAnimationFrame(() => {
       window.requestAnimationFrame(() => {
@@ -13982,10 +13869,13 @@ ${describeKanbanSelectionIssues(selectedRows, { mode: 'dn' })}`);
       if (!Number.isFinite(packQty) || packQty <= 0 || receivedQty <= 0) return;
       const isLooseFlag = Boolean(note.is_loose);
       const isWeightItem = isWeightItemUnit(masterItem?.unit);
+      const packageCount = Math.max(1, Number(note.package_count ?? note.packageCount ?? 1) || 1);
+      const receivedQtyPerPackage = receivedQty / packageCount;
       const computedLoose = isWeightItem
-        ? !isPackingWithinTolerance(receivedQty, packQty, 0.25)
+        ? !isPackingWithinTolerance(receivedQtyPerPackage, packQty, 0.15)
         : packQty > 0 && receivedQty % packQty !== 0;
-      const isLoose = isLooseFlag || computedLoose;
+      // The persisted legacy flag uses exact multiples and is not valid for Kg tolerance scoring.
+      const isLoose = isWeightItem ? computedLoose : (isLooseFlag || computedLoose);
       performance[bucketKey].packingTotal += 1;
       if (isLoose) performance[bucketKey].packingLoose += 1;
       performance[bucketKey].items.add(itemCode);
@@ -14820,6 +14710,8 @@ ${describeKanbanSelectionIssues(selectedRows, { mode: 'dn' })}`);
     ensureSchedulesLoaded: scheduleStore.ensureSchedulesLoaded,
     handleAnalyzeData,
     handleAddPlan,
+    scheduleSaveResult,
+    scheduleSaving,
     handleApproveKanban,
     handleBatchApproveKanban,
     handleBatchApproveAndDn,
@@ -14895,7 +14787,6 @@ ${describeKanbanSelectionIssues(selectedRows, { mode: 'dn' })}`);
     handlePrintPDF,
     handlePrintQualityObjectives,
     handlePrlPrintPdf,
-    handlePrlForecastPreview,
     handlePrlExport,
     handlePrlImport,
     handlePrlModelSelection,
@@ -15051,6 +14942,8 @@ ${describeKanbanSelectionIssues(selectedRows, { mode: 'dn' })}`);
     prlCoverageData,
     prlAutoDraftSummary,
     prlActiveMonthKey,
+    prlForecastSlots,
+    getPrlPeriodQty,
     prlActiveMonthLabel,
     prlMonthKeys,
     prlFilters,
@@ -15061,6 +14954,9 @@ ${describeKanbanSelectionIssues(selectedRows, { mode: 'dn' })}`);
     prlImportHistoryRows,
     prlImportSummary,
     setPrlImportSummary,
+    prlReleaseSummary,
+    setPrlReleaseSummary,
+    prlReleaseLoading,
     prlLoading,
     prlMenuOpen,
     prlMonthLabel,
@@ -15215,6 +15111,7 @@ ${describeKanbanSelectionIssues(selectedRows, { mode: 'dn' })}`);
     setEditingLocationId,
     setEditingModelCode,
     setEditingProcessCode,
+    editingPackingCode,
     setEditingPackingCode,
     setEditingPlantId,
     setEditingVendorId,
@@ -15357,6 +15254,13 @@ ${describeKanbanSelectionIssues(selectedRows, { mode: 'dn' })}`);
           active: mainTab === 'supplier',
           onSelect: () => setMainTab('supplier'),
         },
+        {
+          key: 'logistics',
+          label: 'Logistics',
+          icon: Truck,
+          active: mainTab === 'logistics',
+          onSelect: () => setMainTab('logistics'),
+        },
       ]
     : isProductionUser
       ? [
@@ -15480,6 +15384,13 @@ ${describeKanbanSelectionIssues(selectedRows, { mode: 'dn' })}`);
             icon: Package,
             active: mainTab === 'inventory',
             onSelect: () => setMainTab('inventory'),
+          },
+          {
+            key: 'logistics',
+            label: 'Logistics',
+            icon: Truck,
+            active: mainTab === 'logistics',
+            onSelect: () => setMainTab('logistics'),
           },
           ...(canProduction
             ? [{ key: 'andon', label: 'Andon TV', icon: AlertTriangle, active: mainTab === 'andon', onSelect: () => setMainTab('andon') }]
@@ -15735,6 +15646,13 @@ ${describeKanbanSelectionIssues(selectedRows, { mode: 'dn' })}`);
                   >
                     Supplier Portal
                   </button>
+                  <button
+                    onClick={() => setMainTab('logistics')}
+                    title={MAIN_MENU_DESCRIPTIONS.logistics}
+                    className={`px-4 py-2 rounded-full text-sm transition ${mainTab === 'logistics' ? 'bg-slate-900 text-white shadow' : 'text-slate-600 hover:bg-slate-100'}`}
+                  >
+                    Logistics
+                  </button>
                 </div>
               </div>
             ) : isProductionUser ? (
@@ -15844,6 +15762,13 @@ ${describeKanbanSelectionIssues(selectedRows, { mode: 'dn' })}`);
                     className={`shrink-0 px-3.5 py-2 rounded-full text-sm transition ${mainTab === 'inventory' ? 'bg-slate-900 text-white shadow' : 'text-slate-600 hover:bg-slate-100'}`}
                   >
                     Inventory
+                  </button>
+                  <button
+                    onClick={() => setMainTab('logistics')}
+                    title={MAIN_MENU_DESCRIPTIONS.logistics}
+                    className={`shrink-0 px-3.5 py-2 rounded-full text-sm transition ${mainTab === 'logistics' ? 'bg-amber-500 text-white shadow' : 'text-slate-600 hover:bg-slate-100'}`}
+                  >
+                    Logistics
                   </button>
                   <button
                     type="button"
@@ -16034,7 +15959,7 @@ ${describeKanbanSelectionIssues(selectedRows, { mode: 'dn' })}`);
                 )}
               >
                 {isDashboardTab && <TabDashboard {...tabProps} />}
-                {mainTab === 'supplier' && <TabSupplierPortal {...tabProps} />}
+                {mainTab === 'supplier' && <TabSupplierPortal {...tabProps} canBookDock={isSupplier} />}
                 {mainTab === 'monitoring' && <TabInbound {...tabProps} />}
                 {mainTab === 'fifo' && <TabFifo {...tabProps} />}
                   {mainTab === 'inventory' && <TabInventory {...tabProps} />}
@@ -16047,6 +15972,14 @@ ${describeKanbanSelectionIssues(selectedRows, { mode: 'dn' })}`);
                 {mainTab === 'audit' && <TabAuditLogs {...tabProps} />}
                 {mainTab === 'settings' && <TabSettings {...tabProps} />}
                 {mainTab === 'andon' && <TabAndon {...tabProps} />}
+                {mainTab === 'logistics' && (
+                  <TabLogistics
+                    {...tabProps}
+                    navigationTarget={logisticsNav}
+                    onViewChange={setActiveLogisticsHelpTab}
+                    onOpenHelp={() => setHelpOpen(true)}
+                  />
+                )}
               </Suspense>
             </TabErrorBoundary>
                     {/* MODALS */}
@@ -16091,9 +16024,54 @@ ${describeKanbanSelectionIssues(selectedRows, { mode: 'dn' })}`);
                     {showKanbanCardModal && (
                       <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm print:static print:bg-white print:p-0 print:items-start print:justify-start kanban-print-scope">
                         <div className="bg-white rounded-xl shadow-2xl w-full max-w-5xl flex flex-col max-h-[90vh] overflow-hidden print:shadow-none print:rounded-none print:max-h-none kanban-print-page">
-                          <div className="p-4 border-b flex justify-between items-center print:hidden">
+                          <div className="p-4 border-b flex flex-wrap justify-between items-center gap-3 print:hidden">
                             <div className="text-sm font-semibold">Kanban Cards</div>
-                            <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center justify-end gap-2">
+                              <label className="flex items-center gap-1 text-xs text-slate-600">
+                                Line / Store
+                                <select
+                                  value={kanbanCardLineFilter}
+                                  onChange={(event) => setKanbanCardLineFilter(event.target.value)}
+                                  className="max-w-40 rounded border bg-white px-2 py-1.5 text-xs text-slate-700"
+                                >
+                                  <option value="all">Semua line</option>
+                                  {kanbanCardLineOptions.map((line) => (
+                                    <option key={line} value={line}>{line}</option>
+                                  ))}
+                                </select>
+                              </label>
+                              <select
+                                value={kanbanCardPrintMode}
+                                onChange={(event) => setKanbanCardPrintMode(event.target.value)}
+                                className="rounded border bg-white px-2 py-1.5 text-xs text-slate-700"
+                                aria-label="Cakupan print"
+                              >
+                                <option value="current">Halaman ini</option>
+                                <option value="range">Rentang halaman</option>
+                              </select>
+                              {kanbanCardPrintMode === 'range' && (
+                                <div className="flex items-center gap-1 text-xs text-slate-600">
+                                  <input
+                                    type="number"
+                                    min="1"
+                                    max={kanbanCardPageCount}
+                                    value={kanbanCardPrintStartPage}
+                                    onChange={(event) => setKanbanCardPrintStartPage(event.target.value)}
+                                    className="w-16 rounded border px-2 py-1.5"
+                                    aria-label="Halaman awal"
+                                  />
+                                  <span>s/d</span>
+                                  <input
+                                    type="number"
+                                    min="1"
+                                    max={kanbanCardPageCount}
+                                    value={kanbanCardPrintEndPage}
+                                    onChange={(event) => setKanbanCardPrintEndPage(event.target.value)}
+                                    className="w-16 rounded border px-2 py-1.5"
+                                    aria-label="Halaman akhir"
+                                  />
+                                </div>
+                              )}
                               <button
                                 onClick={handleKanbanCardPrint}
                                 disabled={!kanbanCardPreviewReady || kanbanCardPayloads.length === 0}
@@ -16115,6 +16093,9 @@ ${describeKanbanSelectionIssues(selectedRows, { mode: 'dn' })}`);
                                   {kanbanCardPreviewSummary.itemLabel}: {kanbanCardPayloads.length} kartu x {kanbanCardPreviewSummary.qtyLabel} = {kanbanCardPreviewSummary.totalQtyLabel}
                                 </div>
                               )}
+                              <div className="mt-0.5 text-[11px] text-amber-700">
+                                Print dibatasi maksimal {kanbanCardMaxPrintPages} halaman per batch agar browser tetap responsif.
+                              </div>
                             </div>
                             <div className="flex items-center gap-2">
                               <button
@@ -17366,6 +17347,12 @@ const MainApp = () => {
       dnNumber: String(params.get('dn') || params.get('dnNumber') || '').trim(),
     };
   }, []);
+  const publicTruckRequestToken = useMemo(() => {
+    if (typeof window === 'undefined') return '';
+    const match = String(window.location.pathname || '').match(/^\/public\/logistics\/truck-request\/([^/]+)\/?$/i);
+    if (!match?.[1]) return '';
+    try { return decodeURIComponent(match[1]); } catch { return ''; }
+  }, []);
   const publicApiFetch = useCallback((path, options = {}) => apiRequest(path, options), []);
 
   useEffect(() => {
@@ -17489,6 +17476,24 @@ const MainApp = () => {
             publicView={publicDnRoute.mode}
             publicDnNumber={publicDnRoute.dnNumber}
           />
+        </Suspense>
+      </>
+    );
+  }
+
+  if (publicTruckRequestToken) {
+    return (
+      <>
+        <ApiStatusBanner
+          online={apiHealth.online}
+          checking={apiHealth.checking}
+          lastCheckedAt={apiHealth.lastCheckedAt}
+          lastError={apiHealth.lastError}
+          lastLatencyMs={apiHealth.lastLatencyMs}
+          onRetry={apiHealth.checkNow}
+        />
+        <Suspense fallback={<div className="min-h-screen bg-slate-50 p-6 text-sm text-slate-500">Memuat form data armada...</div>}>
+          <PublicTruckRequestPage token={publicTruckRequestToken} apiFetch={publicApiFetch} />
         </Suspense>
       </>
     );

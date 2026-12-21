@@ -3,7 +3,10 @@ import { spawn } from 'node:child_process';
 
 const root = path.resolve('C:/Users/matra/monitoring-supplier');
 
-const child = spawn('C:\\\\Windows\\\\System32\\\\cmd.exe', ['/c', 'npm run host'], {
+const child = spawn('C:\\\\Windows\\\\System32\\\\cmd.exe', [
+  '/c',
+  'npm run preview -- --host 0.0.0.0 --port 3000 --strictPort',
+], {
   cwd: root,
   stdio: 'inherit',
   shell: false,

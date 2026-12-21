@@ -7,6 +7,8 @@ import {
   FileSpreadsheet,
   FileUp,
   Filter,
+  History,
+  Loader2,
   Printer,
   Rocket,
   Search,
@@ -17,8 +19,10 @@ import {
 import ImportHistoryTable from '../components/ImportHistoryTable';
 import ImportSummaryModal from '../components/ImportSummaryModal';
 import TabPrlToSupplier from './TabPrlToSupplier';
+import { downloadPrlFailureReport } from '../utils/prlFailureDownload';
 
 const PRL_FORECAST_TIMEOUT_MS = 180000;
+const prlActivityLabels = { import: 'Upload PRL', release: 'Rilis PRL', forecast: 'Forecast Supplier' };
 
 const TabPrl = (props) => {
   const {
@@ -31,6 +35,9 @@ const TabPrl = (props) => {
     prlImportHistoryRows,
     prlImportSummary,
     setPrlImportSummary,
+    prlReleaseSummary,
+    setPrlReleaseSummary,
+    prlReleaseLoading,
     handlePrlImport,
     handlePrlPrintPdf,
     setPrlMenuOpen,
@@ -54,6 +61,8 @@ const TabPrl = (props) => {
     prlMonthLabel,
     prlAutoDraftSummary,
     prlActiveMonthKey,
+    prlForecastSlots,
+    getPrlPeriodQty,
     prlActiveMonthLabel,
     prlLoading,
     prlColumns,
@@ -75,6 +84,68 @@ const TabPrl = (props) => {
   const [categoryFilterOpen, setCategoryFilterOpen] = useState(false);
   const [categoryFilterQuery, setCategoryFilterQuery] = useState('');
   const [supplierPreviewOpen, setSupplierPreviewOpen] = useState(false);
+  const [releaseReportDownloading, setReleaseReportDownloading] = useState(false);
+  const historyDialogRef = useRef(null);
+  const prlToolsButtonRef = useRef(null);
+
+  const openPrlHistory = () => {
+    setPrlMenuOpen(false);
+    historyDialogRef.current?.showModal();
+    void refreshPrlImportHistory();
+  };
+
+  const downloadHistoryError = async (row) => {
+    try {
+      await downloadPrlFailureReport({
+        operation: row.operation === 'release' ? 'Rilis_PRL' : 'Forecast_PRL',
+        year: row.period_year,
+        month: row.period_month,
+        monthLabel: prlMonthLabel(row.period_month),
+        supplier: row.supplier_scope,
+        occurredAt: new Date(row.finished_at || row.created_at),
+        error: { message: row.error_message, status: row.http_status },
+      });
+    } catch {
+      showToastMessage('Gagal mengunduh laporan PRL.');
+    }
+  };
+
+  const downloadReleaseReport = async () => {
+    if (!prlReleaseSummary || releaseReportDownloading) return;
+    setReleaseReportDownloading(true);
+    try {
+      const failedRows = Array.isArray(prlReleaseSummary.failedRows) ? prlReleaseSummary.failedRows : [];
+      const warnings = Array.isArray(prlReleaseSummary.kanbanWarnings) ? prlReleaseSummary.kanbanWarnings : [];
+      const error = prlReleaseSummary.downloadError || {
+        message: prlReleaseSummary.kanbanError
+          || failedRows.map((row) => `${row.itemCode || 'Item'}: ${row.reason || 'Gagal dirilis'}`).join('\n')
+          || 'Rilis PRL selesai dengan peringatan.',
+      };
+      const fileName = await downloadPrlFailureReport({
+        operation: 'Rilis_PRL',
+        year: prlFilters.year || currentYear,
+        month: prlFilters.month,
+        monthLabel: prlMonthLabel(prlFilters.month),
+        supplier: prlFilters.supplier,
+        error,
+        failedRows,
+        warnings,
+        status: prlReleaseSummary.confirmed
+          ? failedRows.length > 0
+            ? 'SELESAI SEBAGIAN'
+            : warnings.length > 0 || prlReleaseSummary.kanbanError
+              ? 'SELESAI DENGAN PERINGATAN'
+              : 'BERHASIL'
+          : 'GAGAL DIKONFIRMASI',
+        releaseSummary: prlReleaseSummary,
+      });
+      showToastMessage(`Laporan ringkasan rilis berhasil didownload: ${fileName}.`);
+    } catch (downloadError) {
+      showToastMessage(`Gagal membuat laporan ringkasan rilis: ${downloadError.message || 'Unknown error'}.`);
+    } finally {
+      setReleaseReportDownloading(false);
+    }
+  };
 
   const filteredModelOptions = useMemo(() => {
     const keyword = modelFilterQuery.trim().toLowerCase();
@@ -259,6 +330,7 @@ const TabPrl = (props) => {
                     />
                     <div className="relative">
                       <button
+                        ref={prlToolsButtonRef}
                         className="px-3 py-2 text-xs border rounded flex items-center gap-2 whitespace-nowrap"
                         onClick={() => setPrlMenuOpen((prev) => !prev)}
                       >
@@ -300,6 +372,13 @@ const TabPrl = (props) => {
                             className="w-full text-left px-4 py-2 text-xs hover:bg-slate-50 flex items-center gap-2"
                           >
                             <Printer size={14} /> Cetak
+                          </button>
+                          <button
+                            type="button"
+                            onClick={openPrlHistory}
+                            className="w-full text-left px-4 py-2 text-xs hover:bg-slate-50 flex items-center gap-2"
+                          >
+                            <History size={14} /> Riwayat PRL
                           </button>
                         </div>
                       )}
@@ -549,12 +628,12 @@ const TabPrl = (props) => {
                       <button
                         type="button"
                         onClick={handlePrlRelease}
-                        disabled={!prlFilters.month}
+                        disabled={!prlFilters.month || prlReleaseLoading}
                         className="h-7 px-2 rounded text-[11px] font-semibold bg-emerald-600 text-white shadow hover:bg-emerald-700 disabled:opacity-60 disabled:cursor-not-allowed flex items-center gap-1 whitespace-nowrap"
                         title="Rilis Kanban Bulan Berjalan"
                       >
                         <Rocket size={12} />
-                        {prlFilters.month ? `Rilis ${prlMonthLabel(prlFilters.month)} ${prlFilters.year}` : 'Rilis'}
+                        {prlReleaseLoading ? 'Merilis...' : prlFilters.month ? `Rilis ${prlMonthLabel(prlFilters.month)} ${prlFilters.year}` : 'Rilis'}
                       </button>
                     )}
                   </div>
@@ -626,6 +705,11 @@ const TabPrl = (props) => {
                           </th>
                         );
                       })}
+                      {prlForecastSlots.map((slot) => (
+                        <th key={slot.offset} className="bg-sky-50 p-2 text-right text-sky-900">
+                          N+{slot.offset}<br />{slot.label}-{String(slot.year).slice(-2)}
+                        </th>
+                      ))}
                     </tr>
                   </thead>
                   <tbody>
@@ -652,11 +736,16 @@ const TabPrl = (props) => {
                             {formatNumber0(row.months?.[month.key])}
                           </td>
                         ))}
+                        {prlForecastSlots.map((slot) => (
+                          <td key={slot.offset} className="bg-sky-50/50 p-2 text-right">
+                            {formatNumber0(getPrlPeriodQty(row, slot) ?? 0)}
+                          </td>
+                        ))}
                       </tr>
                     ))}
                     {prlPaginationMeta.total === 0 && (
                       <tr>
-                        <td colSpan={prlColumns.length} className="p-4 text-center text-slate-400">
+                        <td colSpan={prlColumns.length + prlForecastSlots.length} className="p-4 text-center text-slate-400">
                           Belum ada data PRL. Silakan import file CSV.
                         </td>
                       </tr>
@@ -668,26 +757,169 @@ const TabPrl = (props) => {
                 </div>
               </div>
             </div>
-            <div className="space-y-4">
+            <dialog
+              ref={historyDialogRef}
+              aria-label="Riwayat PRL"
+              onClose={() => prlToolsButtonRef.current?.focus()}
+              className="m-auto max-h-[90vh] w-[96vw] max-w-6xl overflow-auto rounded-2xl border border-slate-200 bg-white p-4 shadow-2xl backdrop:bg-slate-950/60 print:hidden"
+            >
+              <form method="dialog" className="mb-2 flex justify-end">
+                <button type="submit" className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                  Tutup
+                </button>
+              </form>
               <ImportHistoryTable
-                title="Riwayat Import PRL"
-                subtitle="Menampilkan batch upload PRL terakhir beserta status dan error detail."
+                title="Riwayat PRL"
+                subtitle="Upload, hasil rilis, dan kegagalan Forecast Supplier."
                 rows={prlImportHistoryRows}
                 loading={prlImportHistoryLoading}
                 error={prlImportHistoryError}
                 onRefresh={refreshPrlImportHistory}
-                noDataMessage="Belum ada riwayat import PRL."
+                noDataMessage="Belum ada riwayat PRL."
                 columns={[
-                  { key: 'created_at', label: 'Upload Time' },
-                  { key: 'file_name', label: 'File Name', render: (row) => row.file_name || '-' },
-                  { key: 'total_rows', label: 'Rows', className: 'text-right', render: (row) => Number(row.total_rows || 0) },
-                  { key: 'status', label: 'Status' },
-                  { key: 'created_by_name', label: 'User', render: (row) => row.created_by_name || '-' },
-                  { key: 'error_message', label: 'Error', render: (row) => row.error_message || '-' },
+                  { key: 'created_at', label: 'Waktu' },
+                  { key: 'operation', label: 'Proses', render: (row) => prlActivityLabels[row.operation] || prlActivityLabels.import },
+                  {
+                    key: 'context',
+                    label: 'Periode / File / Supplier',
+                    render: (row) => [
+                      [prlMonthLabel(row.period_month), row.period_year].filter(Boolean).join(' '),
+                      row.file_name,
+                      row.operation === 'forecast' ? row.supplier_scope || 'Semua supplier' : null,
+                    ].filter(Boolean).join(' · '),
+                  },
+                  {
+                    key: 'status',
+                    label: 'Status',
+                    render: (row) => row.operation === 'release' && Number(row.result_summary?.failed || 0) > 0
+                      ? Number(row.result_summary?.updated || 0) > 0 ? 'partial' : 'failed'
+                      : row.status,
+                  },
+                  { key: 'created_by_name', label: 'Pengguna' },
+                  {
+                    key: 'result',
+                    label: 'Hasil / Error',
+                    render: (row) => (
+                      <div className="space-y-1">
+                        {(!row.operation || row.operation === 'import') && (
+                          <div>{row.total_rows} baris · {row.inserted_rows} baru · {row.updated_rows} diperbarui · {row.duplicate_rows} duplikat · {row.skipped_rows} dilewati</div>
+                        )}
+                        {row.operation === 'release' && row.status === 'success' && (
+                          <div>{row.result_summary?.newlyReleased ?? 0} baru dirilis · {row.result_summary?.replaced ?? 0} rilis diganti · {row.result_summary?.failed ?? 0} gagal · {row.result_summary?.kanbanCalculated ?? 0} Kanban dihitung ulang</div>
+                        )}
+                        {row.operation === 'release' && row.result_summary?.kanbanError && (
+                          <div className="break-words text-amber-700">{row.result_summary.kanbanError}</div>
+                        )}
+                        {row.operation === 'release' && Array.isArray(row.result_summary?.failedRows) && row.result_summary.failedRows.length > 0 && (
+                          <details>
+                            <summary className="cursor-pointer font-semibold">Detail gagal ({row.result_summary.failedRows.length})</summary>
+                            <ul className="max-h-40 overflow-auto pl-4">
+                              {row.result_summary.failedRows.map((detail, index) => (
+                                <li key={`${detail.itemCode || detail.uniq || 'item'}-${index}`}>
+                                  {detail.itemCode || detail.uniq || 'Item'} · {detail.reason}
+                                </li>
+                              ))}
+                            </ul>
+                          </details>
+                        )}
+                        {row.error_message && <div className="break-words text-rose-700">{row.error_message}</div>}
+                        {Array.isArray(row.error_details) && row.error_details.length > 0 && (
+                          <details>
+                            <summary className="cursor-pointer font-semibold">Detail upload ({row.error_details.length})</summary>
+                            <ul className="max-h-40 overflow-auto pl-4">
+                              {row.error_details.map((detail, index) => (
+                                <li key={index}>Baris {detail.rowNumber} {detail.uniq && `(${detail.uniq})`} · {detail.reason}</li>
+                              ))}
+                            </ul>
+                          </details>
+                        )}
+                        {row.status === 'failed' && ['release', 'forecast'].includes(row.operation) && (
+                          <button type="button" className="font-semibold text-blue-700 hover:underline" onClick={() => downloadHistoryError(row)}>
+                            Download laporan error
+                          </button>
+                        )}
+                      </div>
+                    ),
+                  },
                 ]}
               />
+            </dialog>
             </div>
-            </div>
+            )}
+            {prlReleaseSummary?.open && (
+              <div className="fixed inset-0 z-[90] flex items-center justify-center bg-slate-950/60 p-4">
+                <section role="dialog" aria-modal="true" aria-labelledby="prl-release-summary-title" className="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl">
+                  <div className="flex items-start justify-between gap-4 border-b border-slate-200 px-4 py-3">
+                    <div>
+                      <h2 id="prl-release-summary-title" className="text-sm font-semibold text-slate-900">Ringkasan Rilis PRL</h2>
+                      <p className={`mt-1 text-xs ${prlReleaseSummary.processing ? 'text-blue-700' : !prlReleaseSummary.confirmed ? 'text-rose-700' : prlReleaseSummary.failed > 0 || prlReleaseSummary.kanbanError || prlReleaseSummary.kanbanWarnings?.length ? 'text-amber-700' : 'text-emerald-700'}`}>{prlReleaseSummary.period} · {prlReleaseSummary.message}</p>
+                    </div>
+                    <button type="button" onClick={() => setPrlReleaseSummary(null)} className="rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-50" aria-label="Tutup ringkasan rilis"><span aria-hidden="true">×</span></button>
+                  </div>
+                  <div className="grid grid-cols-3 gap-3 px-4 py-4 text-xs">
+                    <div className="rounded-xl bg-slate-50 px-3 py-2"><div className="text-[10px] uppercase tracking-wide text-slate-500">Item diproses</div><div className="mt-1 font-semibold text-slate-800">{prlReleaseSummary.confirmed ? prlReleaseSummary.total : '-'}</div></div>
+                    <div className="rounded-xl bg-emerald-50 px-3 py-2"><div className="text-[10px] uppercase tracking-wide text-emerald-600">Berhasil dirilis</div><div className="mt-1 font-semibold text-emerald-700">{prlReleaseSummary.confirmed ? prlReleaseSummary.released + prlReleaseSummary.replaced : '-'}</div></div>
+                    <div className={prlReleaseSummary.processing ? 'rounded-xl bg-blue-50 px-3 py-2' : 'rounded-xl bg-amber-50 px-3 py-2'}><div className={`text-[10px] uppercase tracking-wide ${prlReleaseSummary.processing ? 'text-blue-600' : 'text-amber-600'}`}>{prlReleaseSummary.confirmed ? 'Gagal' : 'Status proses'}</div><div className={`mt-1 font-semibold ${prlReleaseSummary.processing ? 'text-blue-700' : 'text-amber-700'}`}>{prlReleaseSummary.confirmed ? prlReleaseSummary.failed : prlReleaseSummary.processing ? 'Menunggu konfirmasi' : 'Tidak berhasil'}</div></div>
+                  </div>
+                  {prlReleaseSummary.confirmed && prlReleaseSummary.releasedAt && (
+                    <p className="border-t border-slate-100 px-4 py-2 text-xs text-slate-500">
+                      Rilis baru: <strong className="text-slate-700">{prlReleaseSummary.released}</strong>
+                      {' · '}Rilis ulang (replacement): <strong className="text-slate-700">{prlReleaseSummary.replaced}</strong>
+                      {' · '}Tanggal rilis terbaru: <strong className="text-slate-700">{new Date(prlReleaseSummary.releasedAt).toLocaleString('id-ID')}</strong>
+                      {prlReleaseSummary.zeroQtyReleased > 0 && ` · ${prlReleaseSummary.zeroQtyReleased} item qty 0 tetap dirilis`}
+                    </p>
+                  )}
+                  {prlReleaseSummary.kanbanError && (
+                    <p className="border-t border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800">
+                      PRL berhasil disimpan, tetapi kalkulasi Kanban gagal: {prlReleaseSummary.kanbanError}
+                    </p>
+                  )}
+                  {prlReleaseSummary.kanbanWarnings?.length > 0 && (
+                    <div className="border-t border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800">
+                      <div className="font-semibold">Siklus BOM dilewati saat kalkulasi Kanban</div>
+                      <ul className="mt-1 list-inside list-disc">
+                        {prlReleaseSummary.kanbanWarnings.map((warning) => <li key={warning}>{warning}</li>)}
+                      </ul>
+                      <p className="mt-1">Rilis PRL tetap disimpan. Perbaiki siklus BOM agar kalkulasi Kanban berikutnya lengkap.</p>
+                    </div>
+                  )}
+                  {prlReleaseSummary.processing ? (
+                    <div className="min-h-0 flex-1 border-t border-blue-100 bg-blue-50/50 px-4 py-4 text-xs text-blue-800">
+                      <div className="font-semibold">Server belum mengonfirmasi hasil akhir.</div>
+                      <p className="mt-1">Jangan menekan Rilis lagi. Buka Histori PRL untuk melihat hasil setelah proses backend selesai.</p>
+                    </div>
+                  ) : <div className="min-h-0 flex-1 overflow-auto border-t border-slate-100 px-4 py-3">
+                    <h3 className="mb-2 text-xs font-semibold text-slate-700">Detail item yang gagal dirilis</h3>
+                    <div className="max-h-[42vh] overflow-auto rounded-xl border border-slate-200">
+                      <table className="min-w-full text-xs">
+                        <thead className="bg-slate-100 text-slate-600"><tr><th className="p-2 text-left">UNIQ / Item</th><th className="p-2 text-left">Alasan gagal</th></tr></thead>
+                        <tbody>
+                          {prlReleaseSummary.failedRows.length > 0 ? prlReleaseSummary.failedRows.map((row, index) => (
+                            <tr key={`${row.itemCode || 'item'}-${index}`} className="border-t">
+                              <td className="p-2 font-semibold">{row.itemCode || row.uniq || '-'}</td>
+                              <td className="p-2 text-rose-700">{row.reason || '-'}</td>
+                            </tr>
+                          )) : (
+                            <tr><td colSpan={2} className="p-4 text-center text-slate-500">Tidak ada item yang gagal dirilis.</td></tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>}
+                  <div className="flex justify-end border-t border-slate-200 px-4 py-3">
+                    <button
+                      type="button"
+                      onClick={downloadReleaseReport}
+                      disabled={releaseReportDownloading}
+                      className="mr-auto inline-flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-60"
+                    >
+                      {releaseReportDownloading ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
+                      {releaseReportDownloading ? 'Menyiapkan...' : 'Download Ringkasan'}
+                    </button>
+                    <button type="button" onClick={() => setPrlReleaseSummary(null)} className="rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800">Tutup</button>
+                  </div>
+                </section>
+              </div>
             )}
             {prlImportSummary?.open && (
               <ImportSummaryModal
@@ -724,6 +956,7 @@ const TabPrl = (props) => {
                   <div className="flex-1 overflow-auto bg-slate-50 p-4">
                     <TabPrlToSupplier
                       apiFetch={apiFetch}
+                      canEmailPrl={canPrlProcess}
                       canViewPrl={canViewPrl}
                       currentYear={currentYear}
                       initialReport={supplierPreviewInitialReport}
@@ -731,6 +964,7 @@ const TabPrl = (props) => {
                       masterVendors={masterVendors}
                       prlFilters={prlFilters}
                       showToastMessage={showToastMessage}
+                      onForecastFailure={refreshPrlImportHistory}
                     />
                   </div>
                 </div>

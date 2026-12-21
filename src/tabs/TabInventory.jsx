@@ -14,14 +14,18 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import TabPackingAssets from './TabPackingAssets';
 
 const TabStockOpname = React.lazy(() => import('./TabStockOpname'));
+const inventoryTabs = ['overview', 'stock', 'lot', 'opname', 'packing'];
 
 const TabInventory = (props) => {
   const {
     apiFetch,
     mainTab,
     canManageItems,
+    canManageMaster,
+    canEditSchedules,
     canUseAI,
     ensureAiConfigured,
     ensureXlsx,
@@ -29,6 +33,7 @@ const TabInventory = (props) => {
     formatRupiah,
     masterLocations = [],
     masterWarehouses = [],
+    masterPackings = [],
     showToastMessage,
     setInventoryShowKanban,
     inventoryShowKanban,
@@ -79,7 +84,10 @@ const TabInventory = (props) => {
   const [inventorySearch, setInventorySearch] = useState('');
   const [inventoryHealthFilter, setInventoryHealthFilter] = useState('all');
   const inventoryRowOptions = useMemo(() => [25, 50, 75], []);
-  const [inventoryTab, setInventoryTab] = useState('overview');
+  const [inventoryTab, setInventoryTab] = useState(() => {
+    const tab = inventoryNav?.tab;
+    return inventoryTabs.includes(tab) && (tab !== 'opname' || canManageItems) ? tab : 'overview';
+  });
   const [inventoryAnalyticsItem, setInventoryAnalyticsItem] = useState(null);
 
   useEffect(() => {
@@ -90,7 +98,7 @@ const TabInventory = (props) => {
 
   useEffect(() => {
     const targetTab = String(inventoryNav?.tab || '').trim();
-    if (!['overview', 'stock', 'lot', 'opname'].includes(targetTab)) return;
+    if (!inventoryTabs.includes(targetTab)) return;
     if (targetTab === 'opname' && !canManageItems) return;
     setInventoryTab(targetTab);
   }, [inventoryNav, canManageItems]);
@@ -322,12 +330,6 @@ const TabInventory = (props) => {
     document.body.classList.add('lot-label-print-active');
     return () => document.body.classList.remove('lot-label-print-active');
   }, [lotLabelOpen]);
-
-  useEffect(() => {
-    if (mainTab === 'inventory') {
-      setInventoryTab('overview');
-    }
-  }, [mainTab]);
 
   useEffect(() => {
     const code = getDetailItemCode();
@@ -634,6 +636,7 @@ const TabInventory = (props) => {
                     { key: 'overview', label: 'Inventory Overview' },
                     { key: 'stock', label: 'Kartu Stok (Main Warehouse)' },
                     { key: 'lot', label: 'Kartu Stok per Lot' },
+                    { key: 'packing', label: 'Packing' },
                     ...(canManageItems ? [{ key: 'opname', label: 'Stock Opname' }] : []),
                   ].map((tab) => (
                     <button
@@ -654,6 +657,19 @@ const TabInventory = (props) => {
                   ))}
                 </div>
               </div>
+
+              {inventoryTab === 'packing' && (
+                <TabPackingAssets
+                  apiFetch={apiFetch}
+                  canManageItems={canManageItems}
+                  canEditPackingAssets={user?.role === 'admin' || user?.permissions?.managePackingAssets === true}
+                  canReturnPacking={canEditSchedules || user?.role === 'admin' || user?.permissions?.managePackingAssets === true}
+                  canUseAI={canUseAI}
+                  canReviewPacking={canManageItems || canManageMaster || user?.role === 'admin'}
+                  masterLocations={masterLocations}
+                  masterPackings={masterPackings}
+                />
+              )}
 
               {inventoryTab === 'opname' && (
                 <Suspense fallback={(

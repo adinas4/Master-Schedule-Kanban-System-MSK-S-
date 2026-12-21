@@ -21,6 +21,9 @@ server/.env.local
 
 # Temp files
 tmp-downloads/*
+tmp/
+artifacts/
+desktop.ini
 tmp-*.png
 backups/
 *.tmp

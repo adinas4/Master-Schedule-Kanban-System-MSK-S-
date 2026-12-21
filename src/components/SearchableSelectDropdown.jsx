@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { ChevronDown, Search, X } from 'lucide-react';
 
 const normalizeSearchableText = (value) => String(value || '').toLowerCase().replace(/\s+/g, ' ').trim();
@@ -19,9 +19,15 @@ const SearchableSelectDropdown = ({
   getOptionValue = defaultGetOptionValue,
   className = '',
   controlClassName = '',
+  ariaLabel,
+  allowClear = true,
+  selectTextOnFocus = false,
+  wrapOptionLabels = false,
 }) => {
+  const listId = useId();
   const rootRef = useRef(null);
   const inputRef = useRef(null);
+  const isTypingRef = useRef(false);
   const [isOpen, setIsOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
@@ -34,8 +40,8 @@ const SearchableSelectDropdown = ({
   const selectedLabel = selectedOption ? getOptionLabel(selectedOption) : normalizedValue;
 
   useEffect(() => {
-    setQuery(selectedLabel || '');
-  }, [selectedLabel]);
+    if (!ariaLabel || !isTypingRef.current) setQuery(selectedLabel || '');
+  }, [ariaLabel, selectedLabel]);
 
   const filteredOptions = useMemo(() => {
     const list = Array.isArray(options) ? options : [];
@@ -58,6 +64,7 @@ const SearchableSelectDropdown = ({
     if (!isOpen) return undefined;
     const handlePointerDown = (event) => {
       if (rootRef.current && !rootRef.current.contains(event.target)) {
+        isTypingRef.current = false;
         setIsOpen(false);
         setQuery(selectedLabel || '');
       }
@@ -77,6 +84,7 @@ const SearchableSelectDropdown = ({
   const selectOption = (option) => {
     if (!option || disabled) return;
     const nextValue = getOptionValue(option);
+    isTypingRef.current = false;
     setQuery(getOptionLabel(option));
     setIsOpen(false);
     setActiveIndex(0);
@@ -110,6 +118,8 @@ const SearchableSelectDropdown = ({
     }
     if (event.key === 'Escape') {
       event.preventDefault();
+      if (ariaLabel && isOpen) event.stopPropagation();
+      isTypingRef.current = false;
       setIsOpen(false);
       setQuery(selectedLabel || '');
     }
@@ -117,16 +127,18 @@ const SearchableSelectDropdown = ({
 
   const handleInputChange = (event) => {
     const nextValue = event.target.value;
+    isTypingRef.current = true;
     setQuery(nextValue);
     if (!isOpen) setIsOpen(true);
     setActiveIndex(0);
-    if (!nextValue.trim() && normalizedValue) {
+    if (allowClear && !nextValue.trim() && normalizedValue) {
       onChange?.('', null);
     }
   };
 
   const clearSelection = () => {
     if (disabled) return;
+    isTypingRef.current = false;
     setQuery('');
     setIsOpen(false);
     setActiveIndex(0);
@@ -134,10 +146,15 @@ const SearchableSelectDropdown = ({
     requestAnimationFrame(() => inputRef.current?.focus());
   };
 
-  const showClearButton = !disabled && (normalizedValue || query);
+  const showClearButton = allowClear && !disabled && (normalizedValue || query);
 
   return (
-    <div ref={rootRef} className={`relative ${className}`}>
+    <div ref={rootRef} className={`relative ${className}`} onBlur={ariaLabel ? (event) => {
+      if (event.currentTarget.contains(event.relatedTarget)) return;
+      isTypingRef.current = false;
+      setIsOpen(false);
+      setQuery(selectedLabel || '');
+    } : undefined}>
       <div
         className={`flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm shadow-sm transition focus-within:border-sky-300 focus-within:ring-2 focus-within:ring-sky-200 ${controlClassName} ${disabled ? 'opacity-60 cursor-not-allowed bg-slate-50' : ''}`}
         onMouseDown={(event) => {
@@ -156,7 +173,17 @@ const SearchableSelectDropdown = ({
           value={query}
           disabled={disabled}
           placeholder={placeholder}
-          onFocus={() => !disabled && setIsOpen(true)}
+          role={ariaLabel ? 'combobox' : undefined}
+          aria-label={ariaLabel}
+          aria-expanded={ariaLabel ? isOpen : undefined}
+          aria-controls={ariaLabel && isOpen ? listId : undefined}
+          aria-autocomplete={ariaLabel ? 'list' : undefined}
+          aria-activedescendant={ariaLabel && isOpen && filteredOptions.length ? `${listId}-${activeIndex}` : undefined}
+          onFocus={(event) => {
+            if (disabled) return;
+            setIsOpen(true);
+            if (selectTextOnFocus) event.currentTarget.select();
+          }}
           onChange={handleInputChange}
           onKeyDown={handleKeyDown}
           className="min-w-0 flex-1 bg-transparent text-sm text-slate-700 outline-none placeholder:text-slate-400"
@@ -176,7 +203,7 @@ const SearchableSelectDropdown = ({
       </div>
 
       {isOpen && !disabled && (
-        <div className="absolute z-50 mt-2 max-h-64 w-full overflow-auto rounded-xl border border-slate-200 bg-white shadow-xl">
+        <div id={ariaLabel ? listId : undefined} role={ariaLabel ? 'listbox' : undefined} aria-label={ariaLabel} className="absolute z-50 mt-2 max-h-64 w-full overflow-auto rounded-xl border border-slate-200 bg-white shadow-xl">
           {filteredOptions.length === 0 ? (
             <div className="px-3 py-2 text-xs text-slate-500">{emptyText}</div>
           ) : (
@@ -189,6 +216,10 @@ const SearchableSelectDropdown = ({
                 <button
                   key={optionValue || `${optionLabel}-${index}`}
                   type="button"
+                  id={ariaLabel ? `${listId}-${index}` : undefined}
+                  role={ariaLabel ? 'option' : undefined}
+                  aria-selected={ariaLabel ? isSelected : undefined}
+                  tabIndex={ariaLabel ? -1 : undefined}
                   onMouseEnter={() => setActiveIndex(index)}
                   onMouseDown={(event) => event.preventDefault()}
                   onClick={() => selectOption(option)}
@@ -197,7 +228,7 @@ const SearchableSelectDropdown = ({
                   }`}
                 >
                   <div className="flex items-center justify-between gap-3">
-                    <span className="min-w-0 flex-1 truncate">{optionLabel || optionValue || '-'}</span>
+                    <span className={`min-w-0 flex-1 ${wrapOptionLabels ? 'break-words whitespace-normal' : 'truncate'}`}>{optionLabel || optionValue || '-'}</span>
                     {isSelected && <span className="text-[10px] font-semibold uppercase tracking-wide text-sky-600">Selected</span>}
                   </div>
                 </button>

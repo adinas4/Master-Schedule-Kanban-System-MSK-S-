@@ -15,6 +15,24 @@ import os from "os";
 import { execFile } from "child_process";
 import { promisify } from "util";
 import Tesseract from "tesseract.js";
+import { registerLogisticsRoutes } from "./routes/logistics.js";
+import { normalizePackingSpecifications } from "./lib/packing-specifications.js";
+import {
+  packingAssetSchema, listPackingAssets, listPackingAssetTypes, registerPackingAssets,
+  updatePackingAsset, inspectPackingAssets, archivePackingAsset, getPackingAssetHistory, recordPackingMovement, parsePackingKanbanItemCode,
+} from "./lib/packing-assets.js";
+import { packingDispatchSchema, parsePackingLoad, dispatchPacking, packingDocumentSql, listPackingOutside, summarizePackingOutside, returnPackingAsset } from "./lib/packing-dispatch.js";
+import { packingPlanningSchema, packingPlanningItemsSql, planningPackingMatchSql, hasPackingUnitMismatch, calculatePackingPlan } from "./lib/packing-planning.js";
+import { packingCategory } from "./lib/packing-categories.js";
+import { packingFlowSchema, listPackingFlowStandards, savePackingFlowStandard } from "./lib/packing-flow-standards.js";
+import { packingProposalSchema, submitPackingProposal, savePackingTrial, reviewPackingStandard, applyPackingStandard } from "./lib/packing-standard-proposals.js";
+import {
+  buildSupplierDocumentEmail,
+  buildSupplierSummaryPdf,
+  createSupplierPdfLink,
+  createSupplierPdfPreviewHandler,
+  SUPPLIER_DOCUMENT_PREVIEW_ROUTE,
+} from "./lib/supplier-document-email.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -30,11 +48,10 @@ const port = Number(process.env.PORT || 4000);
 const jwtSecret = process.env.JWT_SECRET || "dev-secret-change";
 const requestContext = new AsyncLocalStorage();
 const SESSION_INACTIVITY_TIMEOUT_MINUTES = Number(process.env.SESSION_INACTIVITY_TIMEOUT_MINUTES || 15);
-const DEFAULT_RESET_PASSWORD = String(process.env.DEFAULT_RESET_PASSWORD || "123456");
 const isProduction = String(process.env.NODE_ENV || "").trim().toLowerCase() === "production";
 
-if (isProduction && jwtSecret === "dev-secret-change") {
-  console.warn("JWT_SECRET is not set. Set a strong JWT_SECRET before using this deployment for production traffic.");
+if (isProduction && (jwtSecret === "dev-secret-change" || Buffer.byteLength(jwtSecret, "utf8") < 32)) {
+  throw new Error("JWT_SECRET must be configured with at least 32 bytes before starting in production.");
 }
 
 app.disable("x-powered-by");
@@ -78,11 +95,14 @@ app.use("/api", (_req, res, next) => {
 // Increase payload limit to support large Excel imports
 app.use(express.json({ limit: "50mb" }));
 app.use((req, res, next) => {
+  const urlForLog = req.path.toLowerCase().replace(/\/$/, "") === SUPPLIER_DOCUMENT_PREVIEW_ROUTE
+    ? SUPPLIER_DOCUMENT_PREVIEW_ROUTE
+    : req.originalUrl || req.url;
   requestContext.run({
     userId: null,
     role: null,
     method: req.method,
-    path: req.originalUrl || req.url,
+    path: urlForLog,
   }, () => next());
 });
 
@@ -94,7 +114,7 @@ app.use((req, res, next) => {
     if (elapsed < SLOW_REQUEST_MS) return;
     const ctx = requestContext.getStore() || {};
     console.warn(
-      `[slow-request] ${elapsed}ms ${req.method} ${req.originalUrl || req.url} status=${res.statusCode} user=${ctx.userId || "anon"}`,
+      `[slow-request] ${elapsed}ms ${req.method} ${ctx.path || req.path} status=${res.statusCode} user=${ctx.userId || "anon"}`,
     );
   });
   next();
@@ -542,6 +562,7 @@ const permissionKeys = [
   "manageMaster",
   "manageVendors",
   "manageItems",
+  "managePackingAssets",
   "viewPrl",
   "prlProcess",
   "prlImport",
@@ -2142,6 +2163,8 @@ const ensureSchema = async () => {
       updated_at timestamptz not null default now(),
       unique (session_id, item_code, lot_no, location_id)
     );
+    alter table stock_opname_lines
+      add column if not exists snapshot_tag_count numeric check (snapshot_tag_count >= 0);
   `);
 
   await pool.query(`
@@ -3925,6 +3948,47 @@ const ensureSchema = async () => {
       finished_at timestamptz,
       created_by integer references users(id)
     );
+    alter table prl_import_batches
+      add column if not exists operation text not null default 'import',
+      add column if not exists period_year integer,
+      add column if not exists period_month text,
+      add column if not exists supplier_scope text,
+      add column if not exists http_status integer,
+      add column if not exists result_summary jsonb;
+
+    create table if not exists prl_supplier_email_status (
+      supplier_id text not null,
+      period_year integer not null,
+      period_month text not null,
+      forecast_hash text not null,
+      sent_at timestamptz not null default now(),
+      sent_to text not null,
+      sent_by integer references users(id) on delete set null,
+      send_count integer not null default 1,
+      primary key (supplier_id, period_year, period_month)
+    );
+    create table if not exists prl_documents (
+      period_year integer not null,
+      period_month text not null,
+      supplier_key text not null,
+      counter integer not null,
+      document_number text not null,
+      issued_by_name text,
+      issued_at timestamptz,
+      primary key (period_year, period_month, supplier_key),
+      unique (period_year, period_month, counter)
+    );
+    create table if not exists supplier_email_pdfs (
+      content_hash text primary key,
+      pdf bytea not null,
+      created_at timestamptz not null default now()
+    );
+    create table if not exists supplier_email_pdf_links (
+      token_hash text primary key,
+      content_hash text not null references supplier_email_pdfs(content_hash),
+      filename text not null,
+      expires_at timestamptz not null
+    );
   `);
 
   await pool.query(`
@@ -4172,6 +4236,11 @@ const ensureSchema = async () => {
       created_by integer references users(id) on delete set null,
       created_at timestamptz not null default now()
     );
+    alter table customer_material_receipts
+      add column if not exists source_supplier_id text,
+      add column if not exists source_supplier_name text,
+      add column if not exists uom text,
+      add column if not exists package_count integer check (package_count > 0);
   `);
 
   await pool.query(`
@@ -5053,7 +5122,13 @@ const ensureSchema = async () => {
       code text primary key,
       name text not null
     );
+    alter table master_packings
+      add column if not exists specifications jsonb not null default '{}'::jsonb;
   `);
+  await pool.query(packingAssetSchema);
+  await pool.query(packingDispatchSchema);
+  await pool.query(packingPlanningSchema);
+  await pool.query(packingProposalSchema);
 
   await pool.query(`
     create table if not exists master_models (
@@ -5135,7 +5210,11 @@ const ensureSchema = async () => {
       email text,
       lead_time_days integer not null default 0
     );
+    alter table master_vendors
+      add column if not exists supply_category text,
+      add column if not exists ssp_customer_id text references master_customers(id);
   `);
+  await pool.query(packingFlowSchema);
 
   await pool.query(`
     create table if not exists item_suppliers (
@@ -5744,6 +5823,7 @@ const mapRowToSchedule = (row) => {
     onTimeQtyRate: deliveryMetrics.onTimeQtyRate,
     lateQtyRate: deliveryMetrics.lateQtyRate,
     poStatus: row.po_status || null,
+    poLineQtyOrder: row.po_line_qty_order == null ? null : Number(row.po_line_qty_order),
     notes: row.notes,
     hasSplit: row.has_split,
     isSplitResult: row.is_split_result,
@@ -5939,11 +6019,26 @@ const getSmtpMissingConfigMessage = () => (
   "SMTP belum dikonfigurasi. Isi Pengaturan Email Pengirim di menu Pengaturan, atau isi SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, dan SMTP_FROM di server/.env."
 );
 
+const getSmtpTransportOptions = (smtpConfig) => ({
+  host: smtpConfig.host,
+  port: smtpConfig.port,
+  secure: smtpConfig.secure,
+  auth: smtpConfig.user ? { user: smtpConfig.user, pass: smtpConfig.pass } : undefined,
+});
+
 const getPublicAppUrl = () => {
   const raw = String(process.env.PUBLIC_APP_URL || process.env.VITE_PUBLIC_APP_URL || process.env.FRONTEND_URL || "").trim();
   const [first] = parseAllowedOrigins(raw);
   return first || "";
 };
+
+const publishSupplierPdf = (db, pdf, filename) => createSupplierPdfLink(db, {
+  pdf,
+  filename,
+  publicBase: String(process.env.PUBLIC_SUPPLIER_DOCUMENT_URL || getPublicAppUrl()).trim(),
+});
+
+app.get(SUPPLIER_DOCUMENT_PREVIEW_ROUTE, createSupplierPdfPreviewHandler(pool));
 
 const buildSupplierPortalDnUrl = (dnNumber) => {
   const appUrl = getPublicAppUrl();
@@ -5965,8 +6060,8 @@ const buildPublicDnUrl = (dnNumber, mode = "dn-label") => {
   return `${appUrl}/?${params.toString()}`;
 };
 
-const sendHtmlEmail = async ({ to, cc = [], subject, html, text }) => {
-  const smtpConfig = await getSmtpConfig(pool);
+const sendHtmlEmail = async ({ to, cc = [], subject, html, text, connectionTimeout, senderLabel }, db = pool) => {
+  const smtpConfig = await getSmtpConfig(db);
   if (!smtpConfig.host) {
     return { sent: false, notice: getSmtpMissingConfigMessage() };
   }
@@ -5979,13 +6074,12 @@ const sendHtmlEmail = async ({ to, cc = [], subject, html, text }) => {
     throw error;
   }
   const transporter = nodemailer.createTransport({
-    host: smtpConfig.host,
-    port: smtpConfig.port,
-    secure: smtpConfig.secure,
-    auth: smtpConfig.user ? { user: smtpConfig.user, pass: smtpConfig.pass } : undefined,
+    ...getSmtpTransportOptions(smtpConfig),
+    connectionTimeout,
+    greetingTimeout: connectionTimeout,
   });
   const info = await transporter.sendMail({
-    from: smtpConfig.from,
+    from: senderLabel ? formatEmailFromAddress(smtpConfig.from, senderLabel) : smtpConfig.from,
     to,
     cc: cc.length ? cc : undefined,
     subject,
@@ -8072,7 +8166,13 @@ const validateReceiptDraft = async (client, draftId, user = null, options = {}) 
             receivedQty,
           });
         } else {
-          lineIssue = { type: "error", reason: "over_receipt_blocked", message: "Qty receive melebihi outstanding schedule." };
+          lineIssue = {
+            type: "error",
+            reason: "over_receipt_blocked",
+            message: `Qty aktual ${receivedQty} melebihi sisa schedule ${outstandingQty}. Kurangi qty atau aktifkan Izin Over Qty.`,
+            receivedQty,
+            outstandingQty,
+          };
         }
       } else {
         matchBasis = matchBasis || "schedule";
@@ -8106,7 +8206,13 @@ const validateReceiptDraft = async (client, draftId, user = null, options = {}) 
               receivedQty,
             });
           } else {
-            lineIssue = { type: "error", reason: "over_receipt_blocked", message: "Qty receive melebihi outstanding PO line." };
+            lineIssue = {
+              type: "error",
+              reason: "over_receipt_blocked",
+              message: `Qty aktual ${receivedQty} melebihi sisa PO ${remaining}. Kurangi qty atau aktifkan Izin Over Qty.`,
+              receivedQty,
+              outstandingQty: remaining,
+            };
           }
         } else {
           matchBasis = matchBasis || "po_line";
@@ -8161,7 +8267,13 @@ const validateReceiptDraft = async (client, draftId, user = null, options = {}) 
             receivedQty,
           });
         } else {
-          lineIssue = { type: "error", reason: "over_receipt_blocked", message: "Qty receive melebihi qty delivery note." };
+          lineIssue = {
+            type: "error",
+            reason: "over_receipt_blocked",
+            message: `Qty aktual ${receivedQty} melebihi qty delivery note ${docQty}. Kurangi qty atau aktifkan Izin Over Qty.`,
+            receivedQty,
+            outstandingQty: docQty,
+          };
         }
       } else if (!lineIssue) {
         matchBasis = matchBasis || "delivery_note";
@@ -8191,6 +8303,8 @@ const validateReceiptDraft = async (client, draftId, user = null, options = {}) 
         matchStatus,
         reason: lineIssue.reason,
         message: lineIssue.message,
+        receivedQty: lineIssue.receivedQty ?? receivedQty,
+        outstandingQty: lineIssue.outstandingQty ?? null,
       });
     } else if (matchStatus === "held") {
       lineStatus = "validated";
@@ -8260,7 +8374,17 @@ const postReceiptDraft = async (client, draftId, user = null, options = {}) => {
     allowOverReceive: Boolean(options.allowOverReceive),
   });
   if (validation.errorRows.length > 0) {
-    const error = new Error("Draft receipt masih memiliki error.");
+    const errorPreview = validation.errorRows
+      .slice(0, 2)
+      .map((row) => {
+        const lineLabel = Number(row.lineNo) > 0 ? `Baris ${row.lineNo}` : "Baris penerimaan";
+        const itemLabel = String(row.itemCode || "").trim() ? ` (${String(row.itemCode).trim()})` : "";
+        return `${lineLabel}${itemLabel}: ${row.message || row.reason || "data tidak valid"}`;
+      })
+      .join("; ");
+    const remainingErrorCount = Math.max(0, validation.errorRows.length - 2);
+    const remainingErrorLabel = remainingErrorCount > 0 ? `; dan ${remainingErrorCount} error lainnya` : "";
+    const error = new Error(`Penerimaan belum dapat disimpan. ${errorPreview}${remainingErrorLabel}`);
     error.statusCode = 409;
     error.validation = validation;
     throw error;
@@ -10915,13 +11039,16 @@ const isPrlParentCandidateType = (itemType) => {
   return text.includes("fg") || text.includes("finish") || text.includes("sub assy") || text.includes("subassy") || text.includes("sub-assy");
 };
 
-const resolveKanbanBomDemandMap = async (client, rootDemandRows, asOfDate = getTodayDateOnly()) => {
+const resolveKanbanBomDemandMap = async (client, rootDemandRows, asOfDate = getTodayDateOnly(), {
+  childrenByParent, includeIntermediate = false, onCycle,
+} = {}) => {
   const demandMap = new Map();
   const childrenCache = new Map();
 
   const getChildrenCached = async (parentCode) => {
     const code = String(parentCode || "").trim();
     if (!code) return [];
+    if (childrenByParent) return childrenByParent.get(code) || [];
     if (childrenCache.has(code)) return childrenCache.get(code);
     const rows = await getBomChildren(client, code, asOfDate);
     childrenCache.set(code, rows);
@@ -10932,7 +11059,13 @@ const resolveKanbanBomDemandMap = async (client, rootDemandRows, asOfDate = getT
     const code = String(parentCode || "").trim();
     const parentQty = Number(qty || 0);
     if (!code || !Number.isFinite(parentQty) || parentQty <= 0) return;
-    if (stack.includes(code)) {
+    const normalizedCode = code.toLowerCase();
+    const repeatedCode = stack.some((entry) => String(entry || "").trim().toLowerCase() === normalizedCode);
+    if (repeatedCode) {
+      if (onCycle) {
+        onCycle(stack[stack.length - 1] || code, code);
+        return;
+      }
       throw new Error(`BOM cycle detected: ${stack.join(" -> ")} -> ${code}`);
     }
     const children = await getChildrenCached(code);
@@ -10945,10 +11078,18 @@ const resolveKanbanBomDemandMap = async (client, rootDemandRows, asOfDate = getT
       if (!Number.isFinite(requiredQty) || requiredQty <= 0) continue;
       const childCode = String(child.child_code || "").trim();
       if (!childCode) continue;
+      const normalizedChildCode = childCode.toLowerCase();
+      const closesCycle = normalizedChildCode === normalizedCode
+        || stack.some((entry) => String(entry || "").trim().toLowerCase() === normalizedChildCode);
+      if (onCycle && closesCycle) {
+        onCycle(code, childCode);
+        continue;
+      }
       const grandChildren = await getChildrenCached(childCode);
-      if (grandChildren.length === 0) {
+      if (includeIntermediate || grandChildren.length === 0) {
         demandMap.set(childCode, (demandMap.get(childCode) || 0) + requiredQty);
-      } else {
+      }
+      if (grandChildren.length > 0) {
         await visit(childCode, requiredQty, [...stack, code]);
       }
     }
@@ -14182,6 +14323,81 @@ const buildPrlForecastDocumentNumber = (supplierCode, monthKey, year, counterVal
   return `PRL/${cleanSupplierCode}/${romanMonth}/${yearShort}/${counter}`;
 };
 
+const getPrlDocuments = async ({ year, monthKey, suppliers, issuer = null }) => {
+  const list = [...new Map(suppliers.map(({ code, name }) => {
+    const key = String(code || "UNASSIGNED").trim().toUpperCase();
+    return [key, { key, name }];
+  })).values()].sort((left, right) => left.key.localeCompare(right.key));
+  const documents = Object.create(null);
+  const realSuppliers = list.filter(({ key }) => !["ALL", "UNASSIGNED"].includes(key));
+  for (const { key } of list) {
+    if (["ALL", "UNASSIGNED"].includes(key)) {
+      documents[key] = { documentNumber: `PRL/${key}/${PRL_MONTH_ROMAN[monthKey]}/${String(year).slice(-2)}/RINGKAS` };
+    }
+  }
+  if (!realSuppliers.length) return documents;
+
+  const client = await pool.connect();
+  try {
+    await client.query("begin");
+    await client.query("select pg_advisory_xact_lock(hashtext($1))", [`prl-documents:${year}:${monthKey}`]);
+    const existing = await client.query(
+      "select * from prl_documents where period_year = $1 and period_month = $2 and supplier_key = any($3::text[])",
+      [year, monthKey, realSuppliers.map(({ key }) => key)],
+    );
+    const byKey = new Map(existing.rows.map((row) => [row.supplier_key, row]));
+    const unnumbered = realSuppliers.filter(({ key }) => !byKey.has(key));
+    if (unnumbered.length) {
+      const counterResult = await client.query(
+        "select coalesce(max(counter), 0) as counter from prl_documents where period_year = $1 and period_month = $2",
+        [year, monthKey],
+      );
+      let counter = Number(counterResult.rows[0].counter);
+      const config = await getMasterConfigRow(client);
+      const template = String(config?.document_numbering?.prlFormat || "").trim();
+      const clean = (value) => String(value || "").replace(/[^a-zA-Z0-9-]/g, "").toUpperCase();
+      for (const { key, name } of unnumbered) {
+        counter += 1;
+        const number = /\{COUNTER(?::\d+)?\}/i.test(template)
+          ? template
+            .replaceAll("{SUPPLIER_CODE}", clean(key))
+            .replaceAll("{SUPPLIER}", clean(name || key))
+            .replaceAll("{YEAR}", String(year))
+            .replaceAll("{YY}", String(year).slice(-2))
+            .replaceAll("{MONTH}", String(PRL_MONTH_KEYS.indexOf(monthKey) + 1).padStart(2, "0"))
+            .replaceAll("{ROMAN_MONTH}", PRL_MONTH_ROMAN[monthKey])
+            .replace(/\{COUNTER(?::(\d+))?\}/gi, (_, pad) => String(counter).padStart(Math.min(Number(pad || 3), 12), "0"))
+          : buildPrlForecastDocumentNumber(key, monthKey, year, counter);
+        const inserted = await client.query(
+          `insert into prl_documents (period_year, period_month, supplier_key, counter, document_number)
+           values ($1, $2, $3, $4, $5) returning *`,
+          [year, monthKey, key, counter, number],
+        );
+        byKey.set(key, inserted.rows[0]);
+      }
+    }
+    if (issuer) {
+      const issued = await client.query(
+        `update prl_documents set issued_by_name = $4, issued_at = now()
+         where period_year = $1 and period_month = $2 and supplier_key = any($3::text[]) and issued_at is null
+         returning *`,
+        [year, monthKey, realSuppliers.map(({ key }) => key), issuer],
+      );
+      issued.rows.forEach((row) => byKey.set(row.supplier_key, row));
+    }
+    await client.query("commit");
+    for (const [key, row] of byKey) {
+      documents[key] = { documentNumber: row.document_number, issuedBy: row.issued_by_name, issuedAt: row.issued_at };
+    }
+    return documents;
+  } catch (error) {
+    await client.query("rollback").catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+};
+
 const recalculateKanbanFromReleasedPrl = async (client, { year, monthKey, itemCodes = null } = {}) => {
   const targetYear = Number(year) || new Date().getFullYear();
   const targetMonth = String(monthKey || "").toLowerCase();
@@ -14229,7 +14445,10 @@ const recalculateKanbanFromReleasedPrl = async (client, { year, monthKey, itemCo
       activeRootRows.push({ item_code: itemCode, prl_qty: prlQty });
     }
   }
-  const bomDemandMap = await resolveKanbanBomDemandMap(client, activeRootRows, getTodayDateOnly());
+  const bomCycleWarnings = new Set();
+  const bomDemandMap = await resolveKanbanBomDemandMap(client, activeRootRows, getTodayDateOnly(), {
+    onCycle: (parentCode, childCode) => bomCycleWarnings.add(`${parentCode} -> ${childCode}`),
+  });
   const settingsResult = await client.query(
     `
     select
@@ -14332,7 +14551,7 @@ const recalculateKanbanFromReleasedPrl = async (client, { year, monthKey, itemCo
   }
 
   if (stagedRows.length === 0) {
-    return { updated: 0, workingDays };
+    return { updated: 0, workingDays, bomCycleWarnings: Array.from(bomCycleWarnings) };
   }
 
   const itemCodesArray = stagedRows.map((row) => row.itemCode);
@@ -14408,7 +14627,11 @@ const recalculateKanbanFromReleasedPrl = async (client, { year, monthKey, itemCo
       maxQtyArray,
     ],
   );
-  return { updated: result.rowCount, workingDays };
+  return {
+    updated: result.rowCount,
+    workingDays,
+    bomCycleWarnings: Array.from(bomCycleWarnings),
+  };
 };
 
 const loadPrlKanbanCirculationState = async (client, itemCode, options = {}) => {
@@ -16156,6 +16379,7 @@ app.get("/api/audit-logs", authenticate, requireRole("admin"), async (req, res) 
     const end = String(req.query.end || "").trim();
     const userIdRaw = Number(req.query.userId);
     const includeTotal = String(req.query.includeTotal || "") === "1";
+    const summaryOnly = String(req.query.summary || "") === "1";
     const rawLimit = Number(req.query.limit);
     const rawOffset = Number(req.query.offset);
     const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(rawLimit, 1), 1000) : 200;
@@ -16165,11 +16389,11 @@ app.get("/api/audit-logs", authenticate, requireRole("admin"), async (req, res) 
 
     if (start) {
       values.push(start);
-      whereClauses.push(`l.created_at::date >= $${values.length}`);
+      whereClauses.push(`l.created_at >= $${values.length}::date::timestamptz`);
     }
     if (end) {
       values.push(end);
-      whereClauses.push(`l.created_at::date <= $${values.length}`);
+      whereClauses.push(`l.created_at < ($${values.length}::date + 1)::timestamptz`);
     }
     if (Number.isFinite(userIdRaw) && userIdRaw > 0) {
       values.push(Math.trunc(userIdRaw));
@@ -16232,8 +16456,9 @@ app.get("/api/audit-logs", authenticate, requireRole("admin"), async (req, res) 
       : [];
     const whereSql = whereClauses.length ? `where ${whereClauses.join(" and ")}` : "";
     const documentWhereSql = documentWhereClauses.length ? `where ${documentWhereClauses.join(" and ")}` : "";
-    const dataValues = [...values, limit, offset];
-    const dataSql = documentSearchActive
+    const dataValues = [...values, summaryOnly ? limit + 1 : limit, offset];
+    const payloadFields = summaryOnly ? "" : "l.old_data, l.new_data,";
+    const dataSql = documentSearchActive && !summaryOnly
       ? `
       with candidate as materialized (
         select l.id
@@ -16247,8 +16472,7 @@ app.get("/api/audit-logs", authenticate, requireRole("admin"), async (req, res) 
         l.action,
         l.table_name,
         l.record_id,
-        l.old_data,
-        l.new_data,
+        ${payloadFields}
         l.created_at
       from candidate c
       join audit_logs l on l.id = c.id
@@ -16265,17 +16489,20 @@ app.get("/api/audit-logs", authenticate, requireRole("admin"), async (req, res) 
         l.action,
         l.table_name,
         l.record_id,
-        l.old_data,
-        l.new_data,
+        ${payloadFields}
         l.created_at
       from audit_logs l
       left join users u on u.id = l.user_id
-      ${whereSql}
+      ${documentSearchActive ? documentWhereSql : whereSql}
       order by l.created_at desc, l.id desc
       limit $${values.length + 1}
       offset $${values.length + 2}
     `;
     const result = await pool.query(dataSql, dataValues);
+    if (summaryOnly) {
+      res.json({ rows: result.rows.slice(0, limit), hasNext: result.rows.length > limit });
+      return;
+    }
     let total = result.rows.length;
     if (includeTotal) {
       const countResult = await pool.query(
@@ -16302,6 +16529,24 @@ app.get("/api/audit-logs", authenticate, requireRole("admin"), async (req, res) 
     res.json({ rows: result.rows, total });
   } catch (error) {
     res.status(500).json({ error: error.message || "Gagal memuat audit logs." });
+  }
+});
+
+app.get("/api/audit-logs/:id", authenticate, requireRole("admin"), async (req, res) => {
+  const id = req.params.id;
+  if (!/^[1-9]\d{0,18}$/.test(id) || BigInt(id) > 9223372036854775807n) {
+    res.status(400).json({ error: "ID audit tidak valid." });
+    return;
+  }
+  try {
+    const result = await pool.query("select id, old_data, new_data from audit_logs where id = $1", [id]);
+    if (!result.rows.length) {
+      res.status(404).json({ error: "Detail audit tidak ditemukan." });
+      return;
+    }
+    res.json(result.rows[0]);
+  } catch (error) {
+    res.status(500).json({ error: error.message || "Gagal memuat detail audit." });
   }
 });
 
@@ -16396,7 +16641,8 @@ app.post("/api/users/:id/reset-password", authenticate, requireRole("admin"), as
       return;
     }
     const targetUser = userResult.rows[0];
-    const passwordHash = await bcrypt.hash(DEFAULT_RESET_PASSWORD, 10);
+    const temporaryPassword = crypto.randomBytes(18).toString("base64url");
+    const passwordHash = await bcrypt.hash(temporaryPassword, 10);
     await client.query(
       `
       update users
@@ -16424,8 +16670,8 @@ app.post("/api/users/:id/reset-password", authenticate, requireRole("admin"), as
       ok: true,
       userId: targetUser.id,
       username: targetUser.username,
-      defaultPassword: DEFAULT_RESET_PASSWORD,
-      message: `Password user ${targetUser.username} berhasil direset ke default.`,
+      temporaryPassword,
+      message: `Password user ${targetUser.username} direset. Berikan password sementara ini melalui kanal aman dan minta user segera menggantinya.`,
     });
   } catch (error) {
     try {
@@ -16504,7 +16750,38 @@ app.get("/api/schedules", authenticate, requireNotSupplier, async (req, res) => 
 
     const whereSql = whereClauses.length ? ` where ${whereClauses.join(" and ")}` : "";
     let total = null;
-    if (wantsMeta) {
+    if (wantsMeta && !q && !status) {
+      const supplierJoins = supplier
+        ? `
+        left join po_headers ph on ph.po_number = s.po_number
+        left join lateral (
+          select name
+          from master_vendors mv
+          where mv.id = coalesce(s.supplier_id, ph.supplier_id, s.supplier)
+             or mv.id = s.supplier
+             or mv.name = s.supplier
+          order by case
+            when mv.id = coalesce(s.supplier_id, ph.supplier_id, s.supplier) then 0
+            when mv.id = s.supplier then 1
+            when mv.name = s.supplier then 2
+            else 3
+          end
+          limit 1
+        ) mv on true
+        `
+        : "";
+      const countResult = await pool.query(
+        `
+        select count(*)::int as total
+        from schedules s
+        ${supplierJoins}
+        ${whereSql}
+        `,
+        filterValues,
+      );
+      total = Number(countResult.rows[0]?.total || 0);
+    }
+    if (wantsMeta && (q || status)) {
       const countResult = await pool.query(
         `
         select count(*)::int as total
@@ -16563,6 +16840,15 @@ app.get("/api/schedules", authenticate, requireNotSupplier, async (req, res) => 
         ph.supplier_id as po_supplier_id,
         i.name as item_name,
         i.unit as item_unit,
+        coalesce(
+          pl.qty_order,
+          (
+            select sum(pl_match.qty_order)::numeric
+            from po_lines pl_match
+            where lower(trim(pl_match.po_number)) = lower(trim(s.po_number))
+              and lower(trim(pl_match.item_code)) = lower(trim(coalesce(s.item_code, s.item)))
+          )
+        ) as po_line_qty_order,
         coalesce(pl.item_code, s.item_code, s.item) as resolved_item_code,
         rs.related_do_numbers,
         rs.related_receipts,
@@ -16945,6 +17231,7 @@ app.post("/api/schedules", authenticate, requirePermission("editSchedules"), asy
 
 app.post("/api/schedules/bulk", authenticate, requireAnyPermission("editSchedules", "importExport"), async (req, res) => {
   const items = Array.isArray(req.body.items) ? req.body.items : [];
+  const includeOutcome = req.body.includeOutcome === true;
   if (items.length === 0) {
     res.status(400).json({ error: "items kosong" });
     return;
@@ -16953,6 +17240,7 @@ app.post("/api/schedules/bulk", authenticate, requireAnyPermission("editSchedule
   try {
     await client.query("begin");
     const created = [];
+    const changes = [];
     for (let index = 0; index < items.length; index += 1) {
       const item = items[index];
       const data = toDbSchedule(item);
@@ -17063,6 +17351,7 @@ app.post("/api/schedules/bulk", authenticate, requireAnyPermission("editSchedule
 
       const poLine = await resolvePoLineForPayload(client, data);
       const { remaining } = await resolvePoLineScheduleRemaining(client, poLine);
+      const requestedQty = data.requestQty;
       if (!Number.isFinite(data.requestQty) || data.requestQty <= 0) {
         data.requestQty = Math.max(0, remaining);
       } else {
@@ -17072,10 +17361,16 @@ app.post("/api/schedules/bulk", authenticate, requireAnyPermission("editSchedule
           : normalizeScheduleQtyByPack(data.requestQty, packQty, remaining);
       }
       if (!data.allowLooseQty && remaining <= 0) {
+        if (includeOutcome) {
+          changes.push({ itemCode: data.itemCode, requestDate: data.requestDate, requestedQty, savedQty: 0 });
+        }
         continue;
       }
       if (!data.allowLooseQty) {
         data.requestQty = Math.min(data.requestQty, remaining);
+      }
+      if (includeOutcome && requestedQty > 0 && data.requestQty !== requestedQty) {
+        changes.push({ itemCode: data.itemCode, requestDate: data.requestDate, requestedQty, savedQty: data.requestQty });
       }
       data.poLineId = poLine.id;
       await assertUniqueScheduleKey(client, data, null, { rowNumber: index + 1 });
@@ -17118,7 +17413,7 @@ app.post("/api/schedules/bulk", authenticate, requireAnyPermission("editSchedule
     }
     await client.query("commit");
     clearScheduleCache();
-    res.json(created);
+    res.json(includeOutcome ? { created, changes } : created);
   } catch (error) {
     await client.query("rollback");
     res.status(error.statusCode || 500).json({ error: error.message });
@@ -18196,6 +18491,192 @@ app.get("/api/po", authenticate, requireAnyPermission("manageVendors", "manageIt
     if (openOnly) groupedWhereClauses.push("coalesce(po_group.total_qty_remaining, 0) > 0 and lower(trim(po_group.status)) in ('open', 'partial')");
     if (statusFilterSql) groupedWhereClauses.push(statusFilterSql);
     const groupedWhereSql = groupedWhereClauses.length ? `where ${groupedWhereClauses.join(" and ")}` : "";
+
+    // The Master PO screen always requests a bounded page and does not filter on
+    // calculated status. Page the PO headers first so receipt/schedule aggregates
+    // only touch the handful of PO lines that will actually be returned. The
+    // generic query below must aggregate every historical PO before LIMIT, which
+    // becomes slower as receipt_allocations and schedules grow.
+    const canPageHeadersFirst = limit !== null
+      && !openOnly
+      && statusValues.length === 0
+      && !itemCode;
+    if (canPageHeadersFirst) {
+      let total = null;
+      if (wantsMeta) {
+        const countResult = await pool.query(
+          `
+          select count(*)::int as total
+          from po_headers ph
+          left join master_vendors mv on mv.id = ph.supplier_id
+          ${whereSql}
+          `,
+          filterValues,
+        );
+        total = Number(countResult.rows[0]?.total || 0);
+      }
+
+      const pageValues = [...filterValues, limit, offset ?? 0];
+      const limitParam = pageValues.length - 1;
+      const offsetParam = pageValues.length;
+      const pageResult = await pool.query(
+        `
+        with selected_pos as materialized (
+          select
+            ph.po_number,
+            lower(trim(ph.po_number)) as po_key,
+            ph.po_date,
+            ph.supplier_id,
+            mv.name as supplier_name,
+            ph.force_closed
+          from po_headers ph
+          left join master_vendors mv on mv.id = ph.supplier_id
+          ${whereSql}
+          order by ph.po_date desc nulls last, ph.po_number desc
+          limit $${limitParam}
+          offset $${offsetParam}
+        ),
+        page_lines as materialized (
+          select
+            pl.id,
+            pl.po_number,
+            pl.item_code,
+            pl.qty_order,
+            pl.qty_received
+          from po_lines pl
+          join selected_pos sp on sp.po_number = pl.po_number
+        ),
+        valid_receipts as (
+          select
+            ra.po_number,
+            coalesce(ra.po_line_id, rni.po_line_id, s.po_line_id) as po_line_id,
+            lower(trim(coalesce(ra.item_code, rni.item_code, s.item_code, s.item))) as item_code_key,
+            sum(greatest(coalesce(ra.allocated_qty, 0), 0))::numeric as received_qty
+          from receipt_allocations ra
+          join selected_pos sp on sp.po_number = ra.po_number
+          join receive_note_items rni on rni.id = ra.rn_item_id
+          join receive_note_headers rnh on rnh.id = rni.rn_id
+          left join schedules s on s.id = ra.schedule_id
+          where rnh.status = 'posted'
+            and rnh.reversal_of is null
+            and rni.line_status = 'posted'
+          group by
+            ra.po_number,
+            coalesce(ra.po_line_id, rni.po_line_id, s.po_line_id),
+            lower(trim(coalesce(ra.item_code, rni.item_code, s.item_code, s.item)))
+        ),
+        po_line_receipts as (
+          select
+            pl.id as po_line_id,
+            sum(vr.received_qty)::numeric as received_qty
+          from page_lines pl
+          join valid_receipts vr
+            on vr.po_number = pl.po_number
+            and (
+              vr.po_line_id = pl.id
+              or (
+                vr.po_line_id is null
+                and vr.item_code_key = lower(trim(pl.item_code))
+                and (
+                  select count(*)
+                  from page_lines plx
+                  where plx.po_number = vr.po_number
+                    and lower(trim(plx.item_code)) = vr.item_code_key
+                ) = 1
+              )
+            )
+          group by pl.id
+        ),
+        po_line_effective as (
+          select
+            pl.id,
+            pl.po_number,
+            pl.item_code,
+            pl.qty_order,
+            coalesce(plr.received_qty, pl.qty_received, 0)::numeric as qty_received
+          from page_lines pl
+          left join po_line_receipts plr on plr.po_line_id = pl.id
+        ),
+        po_line_remaining as (
+          select
+            pl.id as po_line_id,
+            greatest(
+              coalesce(pl.qty_order, 0)
+              - coalesce(pl.qty_received, 0)
+              - coalesce((
+                select sum(greatest(s.request_qty - s.received_qty, 0))
+                from schedules s
+                where s.po_line_id = pl.id
+                   or (
+                     s.po_line_id is null
+                     and lower(s.po_number) = lower(pl.po_number)
+                     and lower(trim(coalesce(s.item_code, s.item))) = lower(trim(pl.item_code))
+                   )
+              ), 0),
+              0
+            )::numeric as remaining_after_schedule
+          from po_line_effective pl
+        ),
+        schedule_per_po as (
+          select
+            sp.po_key,
+            count(s.id)::int as schedule_count,
+            coalesce(sum(s.request_qty), 0)::numeric as scheduled_qty
+          from selected_pos sp
+          left join schedules s on lower(s.po_number) = lower(sp.po_number)
+          group by sp.po_key
+        ),
+        po_group as (
+          select
+            sp.po_key,
+            sp.po_number,
+            sp.po_date,
+            sp.supplier_id as supplier_code,
+            sp.supplier_name,
+            case
+              when bool_or(coalesce(sp.force_closed, false)) then 'closed'
+              when coalesce(sum(pl.qty_order), 0) <= coalesce(sum(pl.qty_received), 0) then 'closed'
+              when coalesce(sum(pl.qty_received), 0) > 0 then 'partial'
+              else 'open'
+            end as status,
+            bool_or(coalesce(sp.force_closed, false)) as force_closed,
+            coalesce(sum(pl.qty_order), 0) as total_qty_order,
+            coalesce(sum(pl.qty_received), 0) as total_qty_received,
+            coalesce(sum(plrem.remaining_after_schedule), 0) as total_qty_remaining,
+            count(pl.id)::int as line_count
+          from selected_pos sp
+          left join po_line_effective pl on pl.po_number = sp.po_number
+          left join po_line_remaining plrem on plrem.po_line_id = pl.id
+          group by
+            sp.po_key,
+            sp.po_number,
+            sp.po_date,
+            sp.supplier_id,
+            sp.supplier_name
+        )
+        select
+          pg.po_number,
+          pg.po_date,
+          pg.supplier_code,
+          pg.supplier_name,
+          pg.status,
+          pg.force_closed,
+          pg.total_qty_order,
+          pg.total_qty_received,
+          pg.total_qty_remaining,
+          pg.line_count,
+          coalesce(spp.schedule_count, 0)::int as schedule_count,
+          coalesce(spp.scheduled_qty, 0) as total_qty_scheduled
+        from po_group pg
+        left join schedule_per_po spp on spp.po_key = pg.po_key
+        order by pg.po_date desc nulls last, pg.po_number desc
+        `,
+        pageValues,
+      );
+      res.json({ rows: pageResult.rows, total: total ?? pageResult.rows.length });
+      return;
+    }
+
     let total = null;
     if (wantsMeta) {
       const countResult = await pool.query(
@@ -18969,10 +19450,17 @@ app.get("/api/supplier/prl", authenticate, requireSupplier, async (req, res) => 
     }
 
     const result = await pool.query(sql, queryValues);
+    const documentGroups = new Map();
+    for (const row of result.rows) {
+      const periodKey = `${row.year}:${row.month_key}`;
+      if (!documentGroups.has(periodKey)) documentGroups.set(periodKey, { year: row.year, monthKey: row.month_key, suppliers: [] });
+      documentGroups.get(periodKey).suppliers.push({ code: row.supplier_code || supplierId, name: row.supplier_name });
+    }
+    const periodDocuments = new Map(await Promise.all([...documentGroups].map(async ([key, group]) => [key, await getPrlDocuments(group)])));
     const rows = (result.rows || []).map((row) => ({
       ...row,
       document_type: "PRL",
-      prl_number: buildPrlForecastDocumentNumber(row.supplier_code || supplierId, row.month_key, row.year, 1),
+      prl_number: periodDocuments.get(`${row.year}:${row.month_key}`)[String(row.supplier_code || supplierId).trim().toUpperCase()].documentNumber,
       month_label: formatPrlShortMonthLabel(Number(row.month_no || 1) - 1, row.year),
       status: "active",
     }));
@@ -22464,113 +22952,39 @@ app.get("/api/delivery-notes/:id/items", authenticate, async (req, res) => {
   }
 });
 
-const buildDeliveryNoteSupplierEmail = ({ dn, vendor, items }) => {
+const buildDeliveryNoteSupplierEmail = async ({ dn, vendor, items, db, publish }) => {
   const dnNumber = String(dn?.dn_number || "").trim();
   const supplierName = String(vendor?.name || dn?.supplier || dn?.supplier_id || "-").trim();
-  const supplierCode = String(vendor?.id || dn?.supplier_id || dn?.supplier || "").trim();
   const labelUrl = buildPublicDnUrl(dnNumber, "dn-label");
-  const previewUrl = buildPublicDnUrl(dnNumber, "dn-preview");
-  const portalUrl = labelUrl;
-  const dateLabel = formatDateEnLong(dn?.created_at || dn?.planned_date);
-  const deliveryDateLabel = formatDateEnLong(dn?.planned_date || dn?.created_at);
-  const totalQty = (items || []).reduce((sum, row) => sum + Number(row?.request_qty || 0), 0);
-  const totalLabels = (items || []).reduce((sum, row) => {
-    const qty = Number(row?.request_qty || 0);
-    const snp = Number(row?.pack_qty || 0);
-    if (!Number.isFinite(qty) || qty <= 0) return sum;
-    if (!Number.isFinite(snp) || snp <= 0) return sum + 1;
-    return sum + Math.ceil(qty / snp);
-  }, 0);
-  const itemRowsHtml = (items || []).map((row, index) => {
-    const qty = Number(row?.request_qty || 0);
-    const snp = Number(row?.pack_qty || 0);
-    const labelCount = Number.isFinite(snp) && snp > 0 ? Math.ceil(qty / snp) : 1;
-    const partName = row?.item_name || row?.item_name_master || row?.part_name || row?.name || "";
-    const partNo = row?.part_no || row?.item_part_no || "";
-    return `
-      <tr>
-        <td style="padding:8px 10px;border-bottom:1px solid #e5e7eb;color:#475569;">${index + 1}</td>
-        <td style="padding:8px 10px;border-bottom:1px solid #e5e7eb;color:#0f172a;font-weight:600;">${escapeHtml(row?.item_code || "-")}</td>
-        <td style="padding:8px 10px;border-bottom:1px solid #e5e7eb;color:#475569;">${escapeHtml(partNo || "-")}</td>
-        <td style="padding:8px 10px;border-bottom:1px solid #e5e7eb;color:#475569;">${escapeHtml(partName || "-")}</td>
-        <td style="padding:8px 10px;border-bottom:1px solid #e5e7eb;color:#0f172a;text-align:right;font-weight:600;">${formatNumberId(qty)}</td>
-        <td style="padding:8px 10px;border-bottom:1px solid #e5e7eb;color:#475569;text-align:right;">${Number.isFinite(snp) && snp > 0 ? formatNumberId(snp) : "-"}</td>
-        <td style="padding:8px 10px;border-bottom:1px solid #e5e7eb;color:#475569;text-align:right;">${formatNumberId(labelCount)}</td>
-      </tr>
-    `;
-  }).join("");
-  const previewLinkHtml = previewUrl
-    ? `<a href="${escapeHtml(previewUrl)}" style="color:#008cff;text-decoration:none;font-weight:600;">Click here to preview DN PDF</a>`
-    : `<span style="color:#94a3b8;">Preview URL belum dikonfigurasi</span>`;
-  const labelLinkHtml = labelUrl
-    ? `<a href="${escapeHtml(labelUrl)}" style="color:#008cff;text-decoration:none;font-weight:600;">Click here to set label incoming</a>`
-    : `<span style="color:#94a3b8;">Label URL belum dikonfigurasi</span>`;
-  const subject = `Supplier Order ${dnNumber}`;
-  const html = `<!doctype html>
-<html>
-  <body style="margin:0;background-color:#f2f3f5;font-family:Arial,Helvetica,sans-serif;color:#475569;">
-    <div style="padding:58px 16px 28px;">
-      <div style="max-width:600px;margin:0 auto;background:#ffffff;padding:30px 30px 34px;border:1px solid #e5e7eb;">
-        <div style="text-align:center;margin-bottom:26px;">
-          <div style="display:inline-block;width:58px;height:58px;line-height:58px;border:3px solid #1f5d7c;border-radius:50%;font-size:28px;font-weight:bold;color:#1f5d7c;">M</div>
-        </div>
-        <p style="margin:0 0 28px;font-size:14px;line-height:1.6;">Dear <strong>${escapeHtml(supplierName)}</strong>,</p>
-        <p style="margin:0 0 10px;font-size:14px;line-height:1.6;">Please process the following Supplier Order :</p>
-        <table role="presentation" cellpadding="0" cellspacing="0" style="border-collapse:collapse;font-size:13px;line-height:1.9;margin-bottom:22px;">
-          <tr><td style="width:120px;color:#64748b;">Number</td><td style="width:12px;">:</td><td style="color:#475569;">${escapeHtml(dnNumber || "-")}</td></tr>
-          <tr><td style="color:#64748b;">Supplier</td><td>:</td><td style="color:#475569;">${escapeHtml(supplierName)}${supplierCode ? ` (${escapeHtml(supplierCode)})` : ""}</td></tr>
-          <tr><td style="color:#64748b;">Date</td><td>:</td><td style="color:#475569;">${escapeHtml(dateLabel)}</td></tr>
-          <tr><td style="color:#64748b;">Delivery</td><td>:</td><td style="color:#475569;">${escapeHtml(deliveryDateLabel)}</td></tr>
-          <tr><td style="color:#64748b;">Total Qty</td><td>:</td><td style="color:#475569;">${formatNumberId(totalQty)}</td></tr>
-          <tr><td style="color:#64748b;">Total Label</td><td>:</td><td style="color:#475569;">${formatNumberId(totalLabels)}</td></tr>
-          <tr><td style="color:#64748b;">DN PDF</td><td>:</td><td>${previewLinkHtml}</td></tr>
-          <tr><td style="color:#64748b;">Label</td><td>:</td><td>${labelLinkHtml}</td></tr>
-        </table>
-        <table cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;font-size:12px;margin:0 0 26px;border-top:1px solid #e5e7eb;">
-          <thead>
-            <tr>
-              <th align="left" style="padding:8px 10px;border-bottom:1px solid #e5e7eb;background:#f8fafc;color:#475569;">No</th>
-              <th align="left" style="padding:8px 10px;border-bottom:1px solid #e5e7eb;background:#f8fafc;color:#475569;">Item</th>
-              <th align="left" style="padding:8px 10px;border-bottom:1px solid #e5e7eb;background:#f8fafc;color:#475569;">Part No</th>
-              <th align="left" style="padding:8px 10px;border-bottom:1px solid #e5e7eb;background:#f8fafc;color:#475569;">Part Name</th>
-              <th align="right" style="padding:8px 10px;border-bottom:1px solid #e5e7eb;background:#f8fafc;color:#475569;">Qty</th>
-              <th align="right" style="padding:8px 10px;border-bottom:1px solid #e5e7eb;background:#f8fafc;color:#475569;">SNP</th>
-              <th align="right" style="padding:8px 10px;border-bottom:1px solid #e5e7eb;background:#f8fafc;color:#475569;">Label</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${itemRowsHtml || `<tr><td colspan="7" style="padding:10px;color:#94a3b8;">Tidak ada item.</td></tr>`}
-          </tbody>
-        </table>
-        <p style="margin:0 0 3px;font-size:14px;line-height:1.6;">Best Regards,</p>
-        <p style="margin:0;font-size:14px;line-height:1.6;">Recv-MRP</p>
-      </div>
-      <div style="max-width:600px;margin:26px auto 0;text-align:center;color:#9ca3af;font-size:12px;line-height:1.7;">
-        <div>This email sent and manage by system, please do not reply</div>
-        <div style="margin-top:22px;color:#008cff;font-size:16px;font-weight:bold;">PT. Matra Roda Piranti</div>
-        <div style="margin-top:22px;">More info please contact us :</div>
-        <div>Logistik / PPIC MRP</div>
-      </div>
-    </div>
-  </body>
-</html>`;
-  const text = [
-    `Dear ${supplierName},`,
-    "",
-    "Please process the following Supplier Order:",
-    `Number: ${dnNumber || "-"}`,
-    `Supplier: ${supplierName}`,
-    `Date: ${dateLabel}`,
-    `Delivery: ${deliveryDateLabel}`,
-    `Total Qty: ${formatNumberId(totalQty)}`,
-    `Total Label: ${formatNumberId(totalLabels)}`,
-    `DN PDF: ${previewUrl || "-"}`,
-    `Label: ${labelUrl || "-"}`,
-    "",
-    "Best Regards,",
-    "Recv-MRP",
-  ].join("\n");
-  return { subject, html, text, portalUrl, previewUrl, labelUrl, totalQty, totalLabels };
+  const deliveryDate = formatDateId(dn?.planned_date || dn?.created_at);
+  const details = [
+    ["Nomor DN", dnNumber || "-"],
+    ["Tanggal pengiriman", deliveryDate],
+    ["Jumlah item", formatNumberId(items.length)],
+  ];
+  let previewUrl = "";
+  if (publish) {
+    const pdf = await buildSupplierSummaryPdf({
+      title: "Delivery Note", supplier: supplierName, details,
+      headers: ["No.", "Uniq", "Part No", "Nama Part", "Qty", "SNP", "Label"],
+      rows: items.map((row, index) => {
+        const qty = Number(row.request_qty || 0);
+        const snp = Number(row.pack_qty || 0);
+        const labels = qty > 0 ? Math.ceil(qty / (snp > 0 ? snp : qty)) : 0;
+        return [index + 1, row.item_code || "-", row.part_no || row.item_part_no || "-",
+          row.item_name || row.item_name_master || "-", formatNumberId(qty),
+          snp > 0 ? formatNumberId(snp) : "-", formatNumberId(labels)];
+      }),
+    });
+    previewUrl = await publishSupplierPdf(db, pdf, `DN-${dnNumber}.pdf`);
+  }
+  const mail = buildSupplierDocumentEmail({
+    supplier: supplierName, title: "Delivery Note", details, previewUrl,
+    sender: "Tim Logistik MRP",
+    instruction: "Silakan buka Delivery Note untuk melihat rincian pesanan dan pengiriman.",
+    secondaryLink: { url: labelUrl, label: "Siapkan label incoming" },
+  });
+  return { ...mail, subject: `Supplier Order ${dnNumber}`, portalUrl: labelUrl, previewUrl, labelUrl };
 };
 
 app.post("/api/delivery-notes/:id/email", authenticate, requirePermission("editSchedules"), async (req, res) => {
@@ -22631,10 +23045,12 @@ app.post("/api/delivery-notes/:id/email", authenticate, requirePermission("editS
       res.status(400).json({ error: `Format email supplier tidak valid: ${invalidEmails.join(", ")}` });
       return;
     }
-    const emailPayload = buildDeliveryNoteSupplierEmail({
+    const emailPayload = await buildDeliveryNoteSupplierEmail({
       dn,
       vendor,
       items: itemsResult.rows || [],
+      db: client,
+      publish: toEmails.length > 0,
     });
     if (toEmails.length === 0) {
       res.json({
@@ -22657,7 +23073,7 @@ app.post("/api/delivery-notes/:id/email", authenticate, requirePermission("editS
         subject: emailPayload.subject,
         html: emailPayload.html,
         text: emailPayload.text,
-      });
+      }, client);
     } catch (sendError) {
       await client.query(
         "update delivery_notes set email_last_error = $1, email_smtp_status = 'failed', updated_at = now() where id = $2",
@@ -22968,6 +23384,7 @@ const mapCustomerShipmentRow = (row = {}) => ({
   createdAt: row.created_at,
   updatedAt: row.updated_at,
   items: Array.isArray(row.items) ? row.items : [],
+  packing: row.packing ?? [],
 });
 
 const buildCustomerShipmentNumber = async (client, dateValue) => {
@@ -23047,6 +23464,7 @@ const getCustomerShipmentDetail = async (client, shipmentId) => {
     `
     select
       cds.*,
+      ${packingDocumentSql('shipment_id', 'cds.id')} as packing,
       ${customerShipmentItemsJsonSql}
     from customer_delivery_shipments cds
     left join customer_delivery_shipment_items cdsi on cdsi.shipment_id = cds.id
@@ -23116,6 +23534,7 @@ app.get("/api/delivery/customer-shipments", authenticate, requirePermission("edi
       `
       select
         cds.*,
+        ${packingDocumentSql('shipment_id', 'cds.id')} as packing,
         ${customerShipmentItemsJsonSql}
       from customer_delivery_shipments cds
       left join customer_delivery_shipment_items cdsi on cdsi.shipment_id = cds.id
@@ -23458,6 +23877,7 @@ app.post("/api/delivery/customer-shipments/:id/scan-kanban", authenticate, requi
 app.post("/api/delivery/customer-shipments/:id/confirm-loaded", authenticate, requirePermission("editSchedules"), async (req, res) => {
   const client = await pool.connect();
   try {
+    const packing = parsePackingLoad(req.body?.packing);
     const shipmentId = Number(req.params.id);
     if (!Number.isFinite(shipmentId) || shipmentId <= 0) {
       res.status(400).json({ error: "Order Muat tidak valid." });
@@ -23536,6 +23956,7 @@ app.post("/api/delivery/customer-shipments/:id/confirm-loaded", authenticate, re
 
     const sjDate = normalizeDateOnly(req.body?.sjDate || req.body?.sj_date || shipment.sj_date || null) || getTodayDateOnly();
     const customerSjNumber = shipment.customer_sj_number || normalizeDeliveryDocumentNumber(req.body?.customerSjNumber || req.body?.customer_sj_number) || await buildCustomerSjNumber(client, sjDate);
+    await dispatchPacking(client, { ...packing, shipmentId, userId: req.user.id });
     await client.query(
       `
       update customer_delivery_shipments
@@ -23554,9 +23975,9 @@ app.post("/api/delivery/customer-shipments/:id/confirm-loaded", authenticate, re
     res.json({ ok: true, shipment: detail, message: "Confirm muat berhasil. Stock out sudah diposting dan SJ Customer siap dicetak." });
   } catch (error) {
     await client.query("rollback").catch(() => {});
-    const statusCode = Number(error?.code) === 23505 ? 409 : Number(error?.statusCode || 500);
+    const statusCode = error?.code === '23505' ? 409 : Number(error?.statusCode || 500);
     res.status(Number.isFinite(statusCode) ? statusCode : 500).json({
-      error: Number(error?.code) === 23505 ? "Nomor SJ Customer sudah pernah dipakai." : error.message,
+      error: error?.code === '23505' ? "Nomor SJ Customer atau aset packing sudah dipakai." : error.message,
     });
   } finally {
     client.release();
@@ -25549,7 +25970,7 @@ app.post("/api/receive-notes/actual", authenticate, requirePermission("editSched
           packQty: Number.isFinite(Number(allocation.packQty)) ? Number(allocation.packQty) : null,
           docQty: allocation.outstandingQty,
           receivedQty: allocation.allocatedQty,
-          packageCount: item.packageCount,
+          packageCount: scannedInboundCard ? 1 : item.packageCount,
           inputGroupKey,
           arrivalDate,
           notes: item.notes || remarks || null,
@@ -26129,7 +26550,7 @@ app.post("/api/stock-opname/sessions", authenticate, requirePermission("editSche
     const snapshotResult = await client.query(
       `
       insert into stock_opname_lines
-        (session_id, line_no, item_code, item_name, part_no, unit, location_id, location_name, lot_no, batch_id, snapshot_qty, counted_qty, variance_qty, qty_adjustment, uom, scan_mode, scan_source, scan_value, quality_status, reason_code, remarks, counted_by, verified_by, verified_at, posted_movement_id)
+        (session_id, line_no, item_code, item_name, part_no, unit, location_id, location_name, lot_no, batch_id, snapshot_qty, counted_qty, variance_qty, qty_adjustment, uom, scan_mode, scan_source, scan_value, quality_status, reason_code, remarks, counted_by, verified_by, verified_at, posted_movement_id, snapshot_tag_count)
       select
         $1,
         row_number() over (order by i.code asc)::int,
@@ -26155,9 +26576,35 @@ app.post("/api/stock-opname/sessions", authenticate, requirePermission("editSche
         null,
         null,
         null,
-        null
+        null,
+        coalesce(packing.tags, 0) + ceil(greatest(
+          coalesce(i.qty_on_hand, 0) - coalesce(packing.covered_qty, 0), 0
+        ) / coalesce(
+          case when i.pack_qty > 0 then i.pack_qty end,
+          case when ks.lot_qty > 0 then ks.lot_qty end,
+          greatest(coalesce(i.qty_on_hand, 0), 1)
+        ))
       from items i
       left join master_locations ml on ml.id = i.location_id
+      left join kanban_settings ks on ks.item_code = i.code
+      left join lateral (
+        select sum(allocated_qty) as covered_qty,
+               sum(ceil(allocated_qty * package_count / receipt_qty)) as tags
+        from (
+          select receipt_qty, package_count,
+                 least(balance, greatest(i.qty_on_hand - coalesce(newer_balance, 0), 0)) as allocated_qty
+          from (
+            select r.qty as receipt_qty, r.package_count, b.qty_in - b.qty_out as balance,
+                   sum(b.qty_in - b.qty_out) over (
+                     order by b.arrival_date desc nulls last, b.id desc
+                     rows between unbounded preceding and 1 preceding
+                   ) as newer_balance
+            from customer_material_receipts r
+            join stock_batches b on b.id = r.batch_id
+            where r.item_code = i.code and r.package_count is not null and b.qty_in > b.qty_out
+          ) remaining_receipts
+        ) allocated_receipts
+      ) packing on i.qty_on_hand > 0
       where coalesce(i.code, '') <> ''
         and (
           lower(coalesce(i.item_status::text, 'active')) = 'active'
@@ -26240,12 +26687,75 @@ app.get("/api/stock-opname/sessions/:id/lines", authenticate, requirePermission(
       select
         l.*,
         i.name as item_name_ref,
+        i.part_no as item_part_no,
         i.location_name as item_location_name,
         i.line_production,
         i.price,
-        coalesce(i.pack_qty, ks.lot_qty, 0) as snp
+        i.model,
+        i.item_status,
+        coalesce(
+          nullif(item_supplier_ref.supplier_names, ''),
+          nullif(i.supplier_name, ''),
+          v.name
+        ) as supplier_name,
+        coalesce(nullif(process_plant.id, ''), nullif(location_plant.id, '')) as plant_id,
+        coalesce(nullif(process_plant.name, ''), nullif(location_plant.name, '')) as plant_name,
+        bom_parent_ref.parent_codes as bom_parent_codes,
+        coalesce(i.pack_qty, ks.lot_qty, 0) as snp,
+        coalesce(case when i.pack_qty > 0 then i.pack_qty end, case when ks.lot_qty > 0 then ks.lot_qty end, 0) as tag_pack_qty
       from stock_opname_lines l
       left join items i on i.code = l.item_code
+      left join master_vendors v on v.id = i.vendor_id
+      left join lateral (
+        select string_agg(
+          coalesce(nullif(trim(supplier.name), ''), item_supplier.vendor_id),
+          ', '
+          order by item_supplier.share_percent desc, item_supplier.vendor_id asc
+        ) as supplier_names
+        from item_suppliers item_supplier
+        left join master_vendors supplier on supplier.id = item_supplier.vendor_id
+        where item_supplier.item_code = i.code
+      ) item_supplier_ref on true
+      left join master_locations process_location on process_location.id = i.line_production
+      left join master_areas process_area on process_area.id = process_location.area_id
+      left join master_plants process_plant on process_plant.id = process_area.plant_id
+      left join master_locations item_location on item_location.id = i.location_id
+      left join master_areas location_area on location_area.id = item_location.area_id
+      left join master_plants location_plant on location_plant.id = location_area.plant_id
+      left join lateral (
+        with active_headers as (
+          select distinct on (header.parent_code)
+            header.id,
+            header.parent_code
+          from master_bom_headers header
+          where coalesce(
+              header.effective_start_date,
+              header.effective_date,
+              header.created_at::date,
+              current_date
+            ) <= current_date
+            and (header.effective_end_date is null or header.effective_end_date >= current_date)
+          order by
+            header.parent_code,
+            header.revision_no desc nulls last,
+            coalesce(
+              header.effective_start_date,
+              header.effective_date,
+              header.created_at::date,
+              current_date
+            ) desc,
+            header.created_at desc,
+            header.id desc
+        )
+        select string_agg(parent.parent_code, ', ' order by parent.parent_code) as parent_codes
+        from (
+          select distinct bom.parent_code
+          from master_bom bom
+          join active_headers active_header on active_header.id = bom.header_id
+          where bom.child_code = i.code
+            and bom.parent_code <> bom.child_code
+        ) parent
+      ) bom_parent_ref on true
       left join kanban_settings ks on ks.item_code = l.item_code
       where l.session_id = $1
       order by l.line_no asc, l.id asc
@@ -26255,10 +26765,19 @@ app.get("/api/stock-opname/sessions/:id/lines", authenticate, requirePermission(
     res.json(result.rows.map((row) => ({
       ...mapStockOpnameLineRow(row),
       itemNameRef: row.item_name_ref || null,
+      partNo: row.item_part_no || row.part_no || null,
       itemLocationName: row.item_location_name || null,
       lineProduction: row.line_production || null,
+      plantId: row.plant_id || '',
+      plantName: row.plant_name || '',
+      bomParentCodes: row.bom_parent_codes || '',
       price: Number(row.price || 0),
       snp: Number(row.snp || 0),
+      tagPackQty: Number(row.tag_pack_qty || 0),
+      snapshotTagCount: row.snapshot_tag_count == null ? null : Number(row.snapshot_tag_count),
+      model: row.model || '',
+      supplierName: row.supplier_name || '',
+      itemStatus: row.item_status || '',
     })));
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -26335,24 +26854,29 @@ const saveStockOpnameSessionLines = async (req, res) => {
       // PostgreSQL treats NULL values as distinct in a normal unique constraint.
       // Blind-count rows have no lot number, so remove the previous snapshot/count
       // before inserting the imported replacement to prevent duplicate lines.
+      let snapshotTagCount = null;
       if (scanMode !== "scan_lot" && !lotNo) {
-        await client.query(
+        const previousLines = await client.query(
           `
           delete from stock_opname_lines
           where session_id = $1
             and item_code = $2
             and location_id = $3
             and lot_no is null
+          returning snapshot_tag_count, snapshot_qty
           `,
           [session.id, itemCode, locationId],
         );
+        snapshotTagCount = previousLines.rows.find((line) => (
+          line.snapshot_tag_count != null && Number(line.snapshot_qty) === safeSnapshotQty
+        ))?.snapshot_tag_count ?? null;
       }
       const upsertResult = await client.query(
         `
         insert into stock_opname_lines
-          (session_id, line_no, item_code, item_name, part_no, unit, location_id, location_name, lot_no, batch_id, snapshot_qty, counted_qty, variance_qty, qty_adjustment, uom, scan_mode, scan_source, scan_value, quality_status, reason_code, remarks, counted_by, verified_by, verified_at, posted_movement_id)
+          (session_id, line_no, item_code, item_name, part_no, unit, location_id, location_name, lot_no, batch_id, snapshot_qty, counted_qty, variance_qty, qty_adjustment, uom, scan_mode, scan_source, scan_value, quality_status, reason_code, remarks, counted_by, verified_by, verified_at, posted_movement_id, snapshot_tag_count)
         values
-          ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)
+          ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26)
         on conflict (session_id, item_code, lot_no, location_id)
         do update set
           line_no = excluded.line_no,
@@ -26404,6 +26928,7 @@ const saveStockOpnameSessionLines = async (req, res) => {
           req.user?.id || null,
           new Date().toISOString(),
           null,
+          snapshotTagCount,
         ],
       );
       savedLines.push(mapStockOpnameLineRow(upsertResult.rows[0]));
@@ -27522,57 +28047,16 @@ app.post("/api/schedules/reminder-email", authenticate, requirePermission("editS
     const subject = `${reminderMeta.subjectPrefix} Inbound Schedule - ${supplier} - ${formatDateId(requestDate)}`;
     const senderName = String(req.user?.username || "").trim();
     const senderLabel = senderName ? `Logistics Team - ${senderName}` : "Logistics Team";
-    const rowsHtml = schedulesResult.rows.map((row) => {
-      const planQty = Number(row.request_qty || 0);
-      const receivedQty = Number(row.received_qty || 0);
-      const remaining = Math.max(planQty - receivedQty, 0);
-      const isPending = receivedQty <= 0;
-      const statusLabel = isPending ? "BELUM DIKIRIM" : "PARTIAL (KURANG)";
-      const statusStyle = isPending
-        ? "background-color:#fff3cd;color:#856404;"
-        : "background-color:#d1ecf1;color:#0c5460;";
-      return `
-        <tr>
-          <td>${escapeHtml(row.po_number)}</td>
-          <td>${escapeHtml(row.item)}</td>
-          <td>${escapeHtml(row.item_name)}</td>
-          <td style="text-align:center;">${formatDateId(row.request_date)}</td>
-          <td style="text-align:center;">${formatNumberId(planQty)}</td>
-          <td style="text-align:center;font-weight:bold;color:#d9534f;">${formatNumberId(remaining)}</td>
-          <td style="text-align:center;">
-            <span style="${statusStyle} padding:4px 8px;border-radius:4px;font-size:12px;">
-              ${statusLabel}
-            </span>
-          </td>
-        </tr>
-      `;
-    }).join("");
-
-    const html = `
-      <p>Kepada Yth. <strong>${escapeHtml(supplier)}</strong>,</p>
-      <p style="margin:0 0 12px;padding:10px 12px;border-left:4px solid ${reminderMeta.color};background:#f8fafc;font-weight:bold;color:${reminderMeta.color};">
-        ${escapeHtml(reminderMeta.label)} - ${escapeHtml(reminderMeta.message)}
-      </p>
-      <p>Berikut adalah pengingat jadwal kedatangan barang (Inbound Schedule) yang <strong>wajib dikirim</strong> sesuai tanggal di bawah ini:</p>
-      <table border="1" cellpadding="10" cellspacing="0" style="border-collapse: collapse; width: 100%; font-family: Arial, sans-serif;">
-        <thead>
-          <tr style="background-color: #f2f2f2;">
-            <th style="text-align: left;">No. PO</th>
-            <th style="text-align: left;">Item</th>
-            <th style="text-align: left;">Part Name</th>
-            <th style="text-align: center;">Tgl Janji (Plan)</th>
-            <th style="text-align: center;">Total Order</th>
-            <th style="text-align: center; color: red;">SISA (Wajib Kirim)</th>
-            <th style="text-align: center;">Status</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${rowsHtml}
-        </tbody>
-      </table>
-      <p>Mohon konfirmasi kesanggupan pengiriman dengan membalas email ini.</p>
-      <p>Terima kasih,<br><strong>${escapeHtml(senderLabel)}</strong></p>
-    `;
+    const supplierLabel = String(vendorResult.rows[0]?.name || supplier).trim();
+    const details = [
+      ["Jadwal pengiriman", formatDateId(requestDate)],
+      ["Pengingat", reminderMeta.label],
+      ["Jumlah baris", formatNumberId(schedulesResult.rows.length)],
+    ];
+    const emailFields = {
+      supplier: supplierLabel, title: "Pengingat Inbound Schedule", details, sender: senderLabel,
+      instruction: `${reminderMeta.message} Mohon balas email ini untuk konfirmasi kesanggupan pengiriman.`,
+    };
 
     if (toEmails.length === 0) {
       res.json({
@@ -27580,7 +28064,7 @@ app.post("/api/schedules/reminder-email", authenticate, requirePermission("editS
         reminderLevel,
         to: null,
         subject,
-        html,
+        html: buildSupplierDocumentEmail(emailFields).html,
         notice: "Email penerima dokumen supplier belum diisi di Master Vendor. Reminder ditampilkan sebagai preview, belum bisa dikirim otomatis.",
       });
       return;
@@ -27588,9 +28072,24 @@ app.post("/api/schedules/reminder-email", authenticate, requirePermission("editS
 
     const smtpConfig = await getSmtpConfig(client);
     if (!smtpConfig.host) {
-      res.json({ sent: false, reminderLevel, to: recipientLabel, subject, html, notice: getSmtpMissingConfigMessage() });
+      res.json({ sent: false, reminderLevel, to: recipientLabel, subject, html: buildSupplierDocumentEmail(emailFields).html, notice: getSmtpMissingConfigMessage() });
       return;
     }
+    const pdf = await buildSupplierSummaryPdf({
+      title: emailFields.title, supplier: supplierLabel, details,
+      headers: ["No. PO", "Item", "Nama Part", "Tgl Janji", "Qty Plan", "Sisa Kirim", "Status"],
+      rows: schedulesResult.rows.map((row) => {
+        const planned = Number(row.request_qty || 0);
+        const received = Number(row.received_qty || 0);
+        return [
+          row.po_number || "-", row.item || "-", row.item_name || "-", formatDateId(row.request_date),
+          formatNumberId(planned), formatNumberId(Math.max(planned - received, 0)),
+          received <= 0 ? "BELUM DIKIRIM" : "PARTIAL (KURANG)",
+        ];
+      }),
+    });
+    const previewUrl = await publishSupplierPdf(client, pdf, `Reminder-Schedule-${requestDate}.pdf`);
+    const mail = buildSupplierDocumentEmail({ ...emailFields, previewUrl });
     let nodemailer;
     try {
       nodemailer = (await import("nodemailer")).default;
@@ -27608,7 +28107,7 @@ app.post("/api/schedules/reminder-email", authenticate, requirePermission("editS
       from: formatEmailFromAddress(smtpConfig.from, senderLabel),
       to: toEmails,
       subject,
-      html,
+      ...mail,
     });
     const acceptedEmails = Array.isArray(sendInfo?.accepted) ? sendInfo.accepted.map((item) => String(item || "").trim()).filter(Boolean) : [];
     const rejectedEmails = Array.isArray(sendInfo?.rejected) ? sendInfo.rejected.map((item) => String(item || "").trim()).filter(Boolean) : [];
@@ -27686,7 +28185,7 @@ app.post("/api/schedules/reminder-email", authenticate, requirePermission("editS
       notice: rejectedEmails.length > 0 ? `Sebagian penerima ditolak SMTP: ${rejectedEmails.join(", ")}` : "",
     });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    res.status(error.statusCode || 500).json({ error: error.message });
   } finally {
     client.release();
   }
@@ -27705,7 +28204,7 @@ app.post("/api/schedules/send-pdf-email", authenticate, requirePermission("editS
       return;
     }
     if (!pdfBase64) {
-      res.status(400).json({ error: "Lampiran PDF wajib diisi" });
+      res.status(400).json({ error: "Dokumen PDF wajib diisi." });
       return;
     }
 
@@ -27776,7 +28275,7 @@ app.post("/api/schedules/send-pdf-email", authenticate, requirePermission("editS
       return;
     }
     if (!pdfBuffer || pdfBuffer.length === 0) {
-      res.status(400).json({ error: "Lampiran PDF kosong." });
+      res.status(400).json({ error: "Dokumen PDF kosong." });
       return;
     }
 
@@ -27795,47 +28294,24 @@ app.post("/api/schedules/send-pdf-email", authenticate, requirePermission("editS
     const subject = `[PDF] Inbound Schedule - ${supplierLabel} - ${formatDateId(requestDate)}`;
     const senderName = String(req.user?.username || "").trim();
     const senderLabel = senderName ? `Logistics Team - ${senderName}` : "Logistics Team";
-    const html = `
-      <p>Kepada Yth. <strong>${escapeHtml(supplierLabel)}</strong>,</p>
-      <p>Terlampir file PDF <strong>Inbound Schedule</strong> untuk jadwal pengiriman tanggal <strong>${formatDateId(requestDate)}</strong>.</p>
-      <table border="1" cellpadding="8" cellspacing="0" style="border-collapse:collapse;font-family:Arial,sans-serif;font-size:13px;">
-        <tr>
-          <th align="left" style="background:#f8fafc;">Total Baris</th>
-          <td>${formatNumberId(totalRows)}</td>
-        </tr>
-        <tr>
-          <th align="left" style="background:#f8fafc;">Qty Plan</th>
-          <td>${formatNumberId(planQty)}</td>
-        </tr>
-        <tr>
-          <th align="left" style="background:#f8fafc;">Qty Actual</th>
-          <td>${formatNumberId(actualQty)}</td>
-        </tr>
-        <tr>
-          <th align="left" style="background:#f8fafc;">Pending</th>
-          <td>${formatNumberId(pendingCount)}</td>
-        </tr>
-        <tr>
-          <th align="left" style="background:#f8fafc;">Partial</th>
-          <td>${formatNumberId(partialCount)}</td>
-        </tr>
-      </table>
-      <p>Mohon gunakan lampiran PDF sebagai acuan pengiriman dan konfirmasi bila ada perubahan.</p>
-      <p>Terima kasih,<br><strong>${escapeHtml(senderLabel)}</strong></p>
-    `;
+    const previewUrl = await publishSupplierPdf(client, pdfBuffer, fileName);
+    const mail = buildSupplierDocumentEmail({
+      supplier: supplierLabel, title: "Inbound Schedule", previewUrl, sender: senderLabel,
+      details: [
+        ["Periode", formatDateId(requestDate)],
+        ["Total baris", formatNumberId(totalRows)],
+        ["Qty plan", formatNumberId(planQty)],
+        ["Qty actual", formatNumberId(actualQty)],
+        ["Pending / partial", `${formatNumberId(pendingCount)} / ${formatNumberId(partialCount)}`],
+      ],
+      instruction: "Mohon gunakan jadwal ini sebagai acuan pengiriman dan konfirmasi bila ada perubahan.",
+    });
 
     const sendInfo = await transporter.sendMail({
       from: formatEmailFromAddress(smtpConfig.from, senderLabel),
       to: toEmails,
       subject,
-      html,
-      attachments: [
-        {
-          filename: fileName,
-          content: pdfBuffer,
-          contentType: "application/pdf",
-        },
-      ],
+      ...mail,
     });
     const acceptedEmails = Array.isArray(sendInfo?.accepted) ? sendInfo.accepted.map((item) => String(item || "").trim()).filter(Boolean) : [];
     const rejectedEmails = Array.isArray(sendInfo?.rejected) ? sendInfo.rejected.map((item) => String(item || "").trim()).filter(Boolean) : [];
@@ -27910,14 +28386,14 @@ app.post("/api/schedules/send-pdf-email", authenticate, requirePermission("editS
       recipients: buildEmailRecipientReport(toEmails, acceptedEmails, pendingEmails, rejectedEmails),
     });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    res.status(error.statusCode || 500).json({ error: error.message });
   } finally {
     client.release();
   }
 });
 
 app.post("/api/schedules/send-full-pdf-email", authenticate, requirePermission("editSchedules"), async (req, res) => {
-  const client = await pool.connect();
+  let smtpResultReceived = false;
   try {
     const supplier = String(req.body?.supplier || "").trim();
     const scheduleIds = Array.isArray(req.body?.scheduleIds)
@@ -27933,11 +28409,11 @@ app.post("/api/schedules/send-full-pdf-email", authenticate, requirePermission("
       return;
     }
     if (!pdfBase64) {
-      res.status(400).json({ error: "Lampiran PDF wajib diisi" });
+      res.status(400).json({ error: "Dokumen PDF wajib diisi." });
       return;
     }
 
-    const schedulesResult = await client.query(
+    const schedulesResult = await pool.query(
       `
       select
         s.id,
@@ -27963,7 +28439,7 @@ app.post("/api/schedules/send-full-pdf-email", authenticate, requirePermission("
       return;
     }
 
-    const vendorResult = await client.query(
+    const vendorResult = await pool.query(
       "select email, name from master_vendors where id::text = $1::text or name::text = $1::text limit 1",
       [supplier],
     );
@@ -27978,7 +28454,7 @@ app.post("/api/schedules/send-full-pdf-email", authenticate, requirePermission("
       return;
     }
 
-    const smtpConfig = await getSmtpConfig(client);
+    const smtpConfig = await getSmtpConfig(pool);
     if (!smtpConfig.host) {
       res.status(409).json({ error: getSmtpMissingConfigMessage() });
       return;
@@ -28000,16 +28476,9 @@ app.post("/api/schedules/send-full-pdf-email", authenticate, requirePermission("
       return;
     }
     if (!pdfBuffer || pdfBuffer.length === 0) {
-      res.status(400).json({ error: "Lampiran PDF kosong." });
+      res.status(400).json({ error: "Dokumen PDF kosong." });
       return;
     }
-
-    const transporter = nodemailer.createTransport({
-      host: smtpConfig.host,
-      port: smtpConfig.port,
-      secure: smtpConfig.secure,
-      auth: smtpConfig.user ? { user: smtpConfig.user, pass: smtpConfig.pass } : undefined,
-    });
 
     const supplierLabel = String(vendorResult.rows[0]?.name || supplier).trim();
     const senderName = String(req.user?.username || "").trim();
@@ -28023,33 +28492,55 @@ app.post("/api/schedules/send-full-pdf-email", authenticate, requirePermission("
     const actualQty = Number(summary.actualQty || 0);
     const pendingCount = Number(summary.pendingCount || 0);
     const partialCount = Number(summary.partialCount || 0);
-    const html = `
-      <p>Kepada Yth. <strong>${escapeHtml(supplierLabel)}</strong>,</p>
-      <p>Terlampir file PDF <strong>Full Inbound Schedule</strong> untuk <strong>${escapeHtml(periodLabel)}</strong>.</p>
-      <table border="1" cellpadding="8" cellspacing="0" style="border-collapse:collapse;font-family:Arial,sans-serif;font-size:13px;">
-        <tr><th align="left" style="background:#f8fafc;">Total Baris</th><td>${formatNumberId(totalRows)}</td></tr>
-        <tr><th align="left" style="background:#f8fafc;">Qty Plan</th><td>${formatNumberId(planQty)}</td></tr>
-        <tr><th align="left" style="background:#f8fafc;">Qty Actual</th><td>${formatNumberId(actualQty)}</td></tr>
-        <tr><th align="left" style="background:#f8fafc;">Pending</th><td>${formatNumberId(pendingCount)}</td></tr>
-        <tr><th align="left" style="background:#f8fafc;">Partial</th><td>${formatNumberId(partialCount)}</td></tr>
-      </table>
-      <p>Mohon gunakan lampiran PDF sebagai acuan pengiriman dan konfirmasi bila ada perubahan.</p>
-      <p>Terima kasih,<br><strong>${escapeHtml(senderLabel)}</strong></p>
-    `;
-
-    const sendInfo = await transporter.sendMail({
-      from: formatEmailFromAddress(smtpConfig.from, senderLabel),
-      to: toEmails,
-      subject,
-      html,
-      attachments: [
-        {
-          filename: fileName,
-          content: pdfBuffer,
-          contentType: "application/pdf",
-        },
+    const previewUrl = await publishSupplierPdf(pool, pdfBuffer, fileName);
+    const mail = buildSupplierDocumentEmail({
+      supplier: supplierLabel, title: "Full Inbound Schedule", previewUrl, sender: senderLabel,
+      details: [
+        ["Periode", periodLabel],
+        ["Total baris", formatNumberId(totalRows)],
+        ["Qty plan", formatNumberId(planQty)],
+        ["Qty actual", formatNumberId(actualQty)],
+        ["Pending / partial", `${formatNumberId(pendingCount)} / ${formatNumberId(partialCount)}`],
       ],
+      instruction: "Mohon gunakan jadwal ini sebagai acuan pengiriman dan konfirmasi bila ada perubahan.",
     });
+
+    const transporter = nodemailer.createTransport({
+      ...getSmtpTransportOptions(smtpConfig),
+      requireTLS: !smtpConfig.secure,
+      dnsTimeout: 5000,
+      connectionTimeout: 8000,
+      greetingTimeout: 8000,
+      socketTimeout: 25000,
+    });
+    let sendInfo;
+    try {
+      sendInfo = await transporter.sendMail({
+        from: formatEmailFromAddress(smtpConfig.from, senderLabel),
+        to: toEmails,
+        subject,
+        ...mail,
+      });
+      smtpResultReceived = true;
+    } catch (error) {
+      const timedOut = error.code === "ETIMEDOUT";
+      const connectionTimedOut = timedOut && /connection timeout|greeting never received/i.test(error.message);
+      const unconfirmed = (timedOut && !connectionTimedOut)
+        || (["ECONNECTION", "ESOCKET"].includes(error.code) && !error.responseCode);
+      const message = connectionTimedOut
+        ? "Koneksi ke server SMTP timeout sebelum email dikirim. Periksa host, port, dan akses jaringan server aplikasi."
+        : unconfirmed
+          ? "Koneksi SMTP terputus atau kehabisan waktu. Hasil pengiriman belum terkonfirmasi. Periksa riwayat sebelum mengirim ulang."
+          : error.message || "Pengiriman via SMTP gagal.";
+      console.warn("[full-schedule-smtp]", { code: error.code, command: error.command, responseCode: error.responseCode });
+      return res.status(timedOut ? 504 : 502).json({
+        error: message,
+        smtpStatus: unconfirmed ? "unknown" : "failed",
+        to: formatEmailRecipients(toEmails),
+      });
+    } finally {
+      transporter.close();
+    }
     const acceptedEmails = Array.isArray(sendInfo?.accepted) ? sendInfo.accepted.map((item) => String(item || "").trim()).filter(Boolean) : [];
     const rejectedEmails = Array.isArray(sendInfo?.rejected) ? sendInfo.rejected.map((item) => String(item || "").trim()).filter(Boolean) : [];
     const pendingEmails = Array.isArray(sendInfo?.pending) ? sendInfo.pending.map((item) => String(item || "").trim()).filter(Boolean) : [];
@@ -28060,8 +28551,15 @@ app.post("/api/schedules/send-full-pdf-email", authenticate, requirePermission("
     const smtpError = rejectedEmails.length > 0 ? `Penerima ditolak SMTP: ${rejectedEmails.join(", ")}` : null;
     const idsToUpdate = schedulesResult.rows.map((row) => row.id).filter(Boolean);
 
+    if (smtpStatus === "unknown") {
+      return res.status(502).json({
+        error: "SMTP belum mengonfirmasi penerima. Periksa riwayat sebelum mengirim ulang.",
+        smtpStatus,
+        to: formatEmailRecipients(toEmails),
+      });
+    }
     if (smtpStatus === "failed") {
-      await client.query(
+      await pool.query(
         `
         update schedules
         set inbound_email_last_error = $2,
@@ -28083,7 +28581,7 @@ app.post("/api/schedules/send-full-pdf-email", authenticate, requirePermission("
     }
 
     const recipientLabel = formatEmailRecipients(toEmails);
-    const updateResult = await client.query(
+    const updateResult = await pool.query(
       `
       update schedules
       set inbound_email_sent_at = now(),
@@ -28126,9 +28624,14 @@ app.post("/api/schedules/send-full-pdf-email", authenticate, requirePermission("
       recipients: buildEmailRecipientReport(toEmails, acceptedEmails, pendingEmails, rejectedEmails),
     });
   } catch (error) {
-    res.status(500).json({ error: error.message });
-  } finally {
-    client.release();
+    if (smtpResultReceived) {
+      console.error("[full-schedule-email] Gagal menyimpan hasil SMTP:", error.code);
+      return res.status(500).json({
+        error: "Hasil SMTP gagal disimpan. Periksa riwayat sebelum mengirim ulang.",
+        smtpStatus: "unknown",
+      });
+    }
+    res.status(error.statusCode || 500).json({ error: error.message });
   }
 });
 
@@ -28354,6 +28857,8 @@ app.post("/api/inbound-cards/scan", authenticate, requirePermission("editSchedul
       packQty: card.pack_qty || null,
       docQty: docQtyValue,
       receivedQty: qtyValue,
+      packageCount: 1,
+      inputGroupKey: `inbound-card:${card.id}`,
       qcStatus: normalizedQc,
       arrivalDate: arrivalValue || null,
       productionDate: productionDate || null,
@@ -30706,6 +31211,10 @@ app.post("/api/kanban/requests/:id/create-dn", authenticate, requirePermission("
 app.get("/api/prl", authenticate, requirePermission("viewPrl"), async (req, res) => {
   try {
     const year = Number(req.query.year) || new Date().getFullYear();
+    const focusMonth = String(req.query.focusMonth || "").trim().toLowerCase();
+    const focusIndex = PRL_MONTH_KEYS.indexOf(focusMonth);
+    const includePreviousYear = focusIndex === 0;
+    const includeNextYear = focusIndex >= 9;
     const supplier = String(req.query.supplier || "").trim().toLowerCase();
     const limit = Number(req.query.limit);
     const offset = Number(req.query.offset);
@@ -30765,7 +31274,7 @@ app.get("/api/prl", authenticate, requirePermission("viewPrl"), async (req, res)
         select distinct pr.item_code as code
         from prl_records pr
         join items i on i.code = pr.item_code
-        where pr.year = $1
+        where ${includeNextYear ? "pr.year in ($1, $1 + 1)" : "pr.year = $1"}
           and (
             exists (
               select 1
@@ -30803,6 +31312,8 @@ app.get("/api/prl", authenticate, requirePermission("viewPrl"), async (req, res)
         coalesce(i.type_pack, pr.type_pack) as type_pack,
         pr.volume,
         coalesce(pr.months, '{}'::jsonb) as months,
+        ${includePreviousYear ? "previous_prl.months" : "null::jsonb"} as previous_year_months,
+        ${includeNextYear ? "next_prl.months" : "null::jsonb"} as next_year_months,
         coalesce(pr.status, '{}'::jsonb) as status,
         pr.source_type,
         pr.source_ref,
@@ -30836,6 +31347,8 @@ app.get("/api/prl", authenticate, requirePermission("viewPrl"), async (req, res)
         u.role as approved_by_role
       from base_items b
       left join prl_records pr on pr.item_code = b.code and pr.year = $1
+      ${includePreviousYear ? "left join prl_records previous_prl on previous_prl.item_code = b.code and previous_prl.year = $1 - 1" : ""}
+      ${includeNextYear ? "left join prl_records next_prl on next_prl.item_code = b.code and next_prl.year = $1 + 1" : ""}
       left join items i on i.code = b.code
       left join kanban_settings ks on ks.item_code = b.code
       left join master_categories mc on mc.code = i.type
@@ -30894,13 +31407,18 @@ app.get("/api/prl", authenticate, requirePermission("viewPrl"), async (req, res)
   }
 });
 
-app.get("/api/prl/forecast-preview", authenticate, requirePrlForecastPreviewAccess, async (req, res) => {
-  try {
-    const now = new Date();
-    const year = Number(req.query.year) || now.getFullYear();
-    const requestedMonthKey = String(req.query.month || PRL_MONTH_KEYS[now.getMonth()] || "jul").trim().toLowerCase();
-    const monthKey = PRL_MONTH_KEYS.includes(requestedMonthKey) ? requestedMonthKey : PRL_MONTH_KEYS[now.getMonth()];
-    const supplierRaw = String(req.user?.role === "supplier" ? req.user?.supplierId : req.query.supplier || "").trim();
+const recordPrlActivity = (db, req, {
+  operation, year, month, supplier = null, httpStatus = null, message = null, result = null, fileName = null,
+}) => db.query(
+  `insert into prl_import_batches
+    (operation, period_year, period_month, supplier_scope, http_status, error_message,
+     status, total_rows, updated_rows, result_summary, created_by, finished_at, file_name)
+   values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now(), $12)`,
+  [operation, year, month, supplier, httpStatus, message, httpStatus ? "failed" : "success",
+    result?.eligible ?? 0, result?.updated ?? 0, result, req.user?.id || null, fileName],
+);
+
+const buildPrlForecastPreview = async ({ year, monthKey, supplierRaw, now, userId }) => {
     const supplierKey = supplierRaw.toLowerCase();
     const traceStep = async (label, fn) => {
       const started = Date.now();
@@ -30908,7 +31426,7 @@ app.get("/api/prl/forecast-preview", authenticate, requirePrlForecastPreviewAcce
         return await fn();
       } finally {
         console.warn(
-          `[prl-preview] ${label} ${Date.now() - started}ms user=${req.user?.id || "anon"} month=${monthKey} supplier=${supplierKey || "all"}`,
+          `[prl-preview] ${label} ${Date.now() - started}ms user=${userId || "anon"} month=${monthKey} supplier=${supplierKey || "all"}`,
         );
       }
     };
@@ -30935,75 +31453,35 @@ app.get("/api/prl/forecast-preview", authenticate, requirePrlForecastPreviewAcce
         .map((value) => String(value || "").trim().toLowerCase())
         .filter(Boolean),
     );
-    const normalizeSharePercent = (value) => {
-      const numeric = Number(value || 0);
-      return Number.isFinite(numeric) && numeric > 0 ? numeric : 0;
+    const resolveSupplierDemand = (itemRow, fullMonthValues) => {
+      if (!supplierKey) return { ratio: 1, monthValues: fullMonthValues };
+      const matches = (value) => supplierMatchKeys.has(String(value || "").trim().toLowerCase());
+      const supplierRows = Array.isArray(itemRow.suppliers) ? [...itemRow.suppliers] : [];
+      if (!supplierRows.length) {
+        const ratio = Number(matches(itemRow.vendor_id) || matches(itemRow.supplier_name));
+        return { ratio, monthValues: fullMonthValues.map((value) => value * ratio) };
+      }
+
+      // Split the same rounded total for each request, using vendor code to break rounding ties.
+      supplierRows.sort((left, right) => String(left.vendorId).localeCompare(String(right.vendorId)));
+      const matchedIndexes = supplierRows.flatMap((row, index) => {
+        const matched = supplierInfoRow ? row.vendorId === supplierInfoRow.id : matches(row.vendorId) || matches(row.vendorName);
+        return matched ? [index] : [];
+      });
+      const shares = supplierRows.map((row) => Math.max(0, Number(row.sharePercent) || 0));
+      const totalShare = shares.reduce((sum, value) => sum + value, 0);
+      const weights = totalShare > 0 ? shares : shares.map(() => 1);
+      const matchedWeight = matchedIndexes.reduce((sum, index) => sum + weights[index], 0);
+      const ratio = Math.min(1, matchedWeight / (totalShare > 0 ? 100 : weights.length));
+      const splitEntireDemand = totalShare === 0 || Math.abs(totalShare - 100) < 1e-9;
+      const monthValues = fullMonthValues.map((value) => {
+        if (ratio === 0) return 0;
+        if (!splitEntireDemand) return roundQuantity(value * ratio, 2);
+        const allocations = allocateQuantityByWeights(value, weights, 2);
+        return roundQuantity(matchedIndexes.reduce((sum, index) => sum + allocations[index], 0), 2);
+      });
+      return { ratio, monthValues };
     };
-    const supplierShareRatioByItemCode = new Map();
-    const computeSupplierShareRatio = (itemRow) => {
-      if (!supplierKey) return 1;
-      const itemCode = String(itemRow?.code || itemRow?.item_code || "").trim();
-      if (itemCode && supplierShareRatioByItemCode.has(itemCode)) {
-        return supplierShareRatioByItemCode.get(itemCode);
-      }
-      const supplierRows = Array.isArray(itemRow?.suppliers) ? itemRow.suppliers : [];
-      if (supplierRows.length > 0) {
-        const matchedRows = supplierRows.filter((supplierRow) => (
-          supplierMatchKeys.has(String(supplierRow?.vendorId || "").trim().toLowerCase())
-          || supplierMatchKeys.has(String(supplierRow?.vendorName || "").trim().toLowerCase())
-        ));
-        if (matchedRows.length === 0) return 0;
-        const matchedShare = matchedRows.reduce((sum, supplierRow) => (
-          sum + normalizeSharePercent(supplierRow?.sharePercent)
-        ), 0);
-        if (matchedShare > 0) return matchedShare / 100;
-        return matchedRows.length / Math.max(supplierRows.length, 1);
-      }
-      const defaultSupplierMatches = (
-        supplierMatchKeys.has(String(itemRow?.vendor_id || "").trim().toLowerCase())
-        || supplierMatchKeys.has(String(itemRow?.supplier_name || "").trim().toLowerCase())
-      );
-      return defaultSupplierMatches ? 1 : 0;
-    };
-    if (supplierKey && supplierMatchKeys.size > 0) {
-      const supplierShareResult = await traceStep("supplier-share-map", () => pool.query(
-        `
-        with supplier_rows as (
-          select
-            isup.item_code,
-            isup.vendor_id,
-            coalesce(mv.name, isup.vendor_id) as vendor_name,
-            coalesce(isup.share_percent, 0)::numeric as share_percent,
-            (
-              lower(coalesce(isup.vendor_id, '')) = any($1::text[])
-              or lower(coalesce(mv.name, '')) = any($1::text[])
-            ) as is_match
-          from item_suppliers isup
-          left join master_vendors mv on mv.id = isup.vendor_id
-        )
-        select
-          item_code,
-          coalesce(sum(share_percent) filter (where is_match), 0)::numeric as matched_share,
-          count(*) filter (where is_match)::int as matched_count,
-          count(*)::int as supplier_count
-        from supplier_rows
-        group by item_code
-        having count(*) filter (where is_match) > 0
-        `,
-        [Array.from(supplierMatchKeys)],
-      ));
-      for (const row of supplierShareResult.rows || []) {
-        const itemCode = String(row.item_code || "").trim();
-        if (!itemCode) continue;
-        const matchedShare = normalizeSharePercent(row.matched_share);
-        const matchedCount = Number(row.matched_count || 0);
-        const supplierCount = Number(row.supplier_count || 0);
-        const ratio = matchedShare > 0
-          ? matchedShare / 100
-          : matchedCount / Math.max(supplierCount, 1);
-        supplierShareRatioByItemCode.set(itemCode, Math.max(0, Math.min(1, ratio)));
-      }
-    }
     let supplierScopedRootCodes = null;
     if (supplierKey) {
       const scopedRootsResult = await traceStep("supplier-root-scope", () => pool.query(
@@ -31087,6 +31565,7 @@ app.get("/api/prl/forecast-preview", authenticate, requirePrlForecastPreviewAcce
       with root_items as (
         select distinct
           pr.item_code,
+          pr.year,
           coalesce(pr.months, '{}'::jsonb) as months,
           coalesce(pr.status, '{}'::jsonb) as status,
           pr.source_type,
@@ -31107,7 +31586,7 @@ app.get("/api/prl/forecast-preview", authenticate, requirePrlForecastPreviewAcce
           ) as is_parent_item
         from prl_records pr
         join items i on i.code = pr.item_code
-        where pr.year = $1
+        where pr.year = any($1::int[])
           and pr.item_code not ilike 'TEST-%'
           and (
             $2::text[] is null
@@ -31127,35 +31606,44 @@ app.get("/api/prl/forecast-preview", authenticate, requirePrlForecastPreviewAcce
       from root_items r
       order by r.item_code asc
       `,
-      [year, supplierScopedRootCodes],
+      [Array.from(new Set(monthSlots.map((slot) => slot.year))), supplierScopedRootCodes],
     ));
 
     const rootRows = rootRowsResult.rows || [];
     const monthlyTotalsBySlot = new Map();
-    const eligibleRootRows = rootRows.filter((row) => {
+    const demandByRootCode = new Map();
+    const rootForecastStateByCode = new Map();
+    for (const row of rootRows) {
       const code = String(row?.item_code || "").trim();
-      if (!code) return false;
+      if (!code) continue;
       const isParentItem = Boolean(row?.is_parent_item) || isPrlParentCandidateType(row?.type);
-      if (!isParentItem) return false;
-      return monthSlots.some((slot) => Number(row.months?.[slot.monthKey] || 0) > 0);
-    });
+      if (!isParentItem) continue;
+      if (Number(row.year) === Number(monthSlots[1].year)) {
+        const focusMonthForecast = row.months?.[monthSlots[1].monthKey];
+        rootForecastStateByCode.set(code, {
+          status: focusMonthForecast == null ? "missing" : Number(focusMonthForecast) > 0 ? "available" : "zero",
+          qty: Number(focusMonthForecast || 0),
+        });
+      }
+      const demand = demandByRootCode.get(code) || monthSlots.map(() => 0);
+      monthSlots.forEach((slot, index) => {
+        if (slot.year === Number(row.year)) {
+          demand[index] = Number(row.months?.[slot.monthKey] || 0);
+        }
+      });
+      demandByRootCode.set(code, demand);
+    }
     monthSlots.forEach((slot) => monthlyTotalsBySlot.set(slot.monthKey, new Map()));
-    const rootDemandPayload = eligibleRootRows
-      .map((row) => {
-        const rootCode = String(row?.item_code || "").trim();
-        if (!rootCode) return null;
-        const demand = monthSlots.map((slot) => Number(row.months?.[slot.monthKey] || 0));
-        if (!demand.some((qty) => qty > 0)) return null;
-        return {
-          rootCode,
-          q0: demand[0] || 0,
-          q1: demand[1] || 0,
-          q2: demand[2] || 0,
-          q3: demand[3] || 0,
-          q4: demand[4] || 0,
-        };
-      })
-      .filter(Boolean);
+    const rootDemandPayload = Array.from(demandByRootCode)
+      .filter(([, demand]) => demand.some((qty) => qty > 0))
+      .map(([rootCode, demand]) => ({
+        rootCode,
+        q0: demand[0] || 0,
+        q1: demand[1] || 0,
+        q2: demand[2] || 0,
+        q3: demand[3] || 0,
+        q4: demand[4] || 0,
+      }));
     if (rootDemandPayload.length > 0) {
       const bomDemandResult = await traceStep("bom-demand-batch", () => pool.query(
         `
@@ -31336,12 +31824,11 @@ app.get("/api/prl/forecast-preview", authenticate, requirePrlForecastPreviewAcce
       .filter((itemRow) => isPrlForecastLeafType(itemRow.type, itemRow.name, itemRow.code))
       .map((itemRow) => {
         const itemCode = String(itemRow.code || "").trim();
-        const supplierShareRatio = computeSupplierShareRatio(itemRow);
         const fullMonthValues = monthSlots.map((slot) => roundQuantity(
           monthlyTotalsBySlot.get(slot.monthKey)?.get(itemCode) || 0,
           2,
         ));
-        const monthValues = fullMonthValues.map((value) => roundQuantity(value * supplierShareRatio, 2));
+        const { ratio: supplierShareRatio, monthValues } = resolveSupplierDemand(itemRow, fullMonthValues);
         const modelLabel = String(itemRow.model || "-").split(" - ")[0] || "-";
         const nMinusQty = monthValues[0];
         const nQty = monthValues[1];
@@ -31388,9 +31875,9 @@ app.get("/api/prl/forecast-preview", authenticate, requirePrlForecastPreviewAcce
       .sort((left, right) => String(left.partNo || left.itemCode).localeCompare(String(right.partNo || right.itemCode)));
 
     const parentPlanQtyMap = new Map(
-      rootRows.map((row) => [
-        String(row.item_code || "").trim(),
-        roundQuantity(Number(row.months?.[monthKey] || 0), 2),
+      Array.from(demandByRootCode, ([code, demand]) => [
+        code,
+        roundQuantity(demand[1], 2),
       ]),
     );
     const rowsNeedingParentInfo = finalRows
@@ -31402,20 +31889,35 @@ app.get("/api/prl/forecast-preview", authenticate, requirePrlForecastPreviewAcce
     if (uniqueRowsNeedingParentInfo.length > 0) {
       const parentInfoResult = await traceStep("parent-info-batch", () => pool.query(
         `
+        with active_headers as (
+          select distinct on (h.parent_code)
+            h.id,
+            h.parent_code
+          from master_bom_headers h
+          where coalesce(h.effective_start_date, h.effective_date, h.created_at::date, current_date) <= $2::date
+            and (h.effective_end_date is null or h.effective_end_date >= $2::date)
+          order by h.parent_code,
+            h.revision_no desc nulls last,
+            coalesce(h.effective_start_date, h.effective_date, h.created_at::date, current_date) desc,
+            h.created_at desc,
+            h.id desc
+        )
         select
           b.child_code,
           b.parent_code,
           b.quantity,
+          b.yield_factor,
           b.scrap_factor,
           i.name as parent_name,
           i.unit as parent_unit,
           i.type as parent_type
         from master_bom b
+        join active_headers h on h.id = b.header_id
         join items i on i.code = b.parent_code
         where b.child_code = any($1::text[])
         order by b.child_code asc, i.type asc, b.parent_code asc
         `,
-        [uniqueRowsNeedingParentInfo],
+        [uniqueRowsNeedingParentInfo, getTodayDateOnly()],
       ));
       for (const row of parentInfoResult.rows || []) {
         const childCode = String(row.child_code || "").trim();
@@ -31426,7 +31928,9 @@ app.get("/api/prl/forecast-preview", authenticate, requirePrlForecastPreviewAcce
           parentName: String(row.parent_name || "").trim(),
           parentType: String(row.parent_type || "").trim(),
           parentUnit: String(row.parent_unit || "").trim(),
-          usagePerUnit: Number(row.quantity || 0) * (1 + Number(row.scrap_factor || 0) / 100),
+          quantity: Number(row.quantity || 0),
+          yieldFactor: Number(row.yield_factor ?? 1),
+          scrapFactor: Number(row.scrap_factor || 0),
         });
         parentInfoByChildCode.set(childCode, parentRows);
       }
@@ -31444,29 +31948,225 @@ app.get("/api/prl/forecast-preview", authenticate, requirePrlForecastPreviewAcce
           parentName: String(parent.parentName || "").trim(),
           parentType: String(parent.parentType || "").trim(),
           parentPlanQty,
+          parentForecastStatus: rootForecastStateByCode.get(String(parent.parentCode || "").trim())?.status || "missing",
+          quantity: Number(parent.quantity || 0),
+          yieldFactor: Number(parent.yieldFactor ?? 1),
+          scrapFactor: Number(parent.scrapFactor || 0),
+          usagePerUnit: Number(parent.quantity || 0)
+            / (Number(parent.yieldFactor) > 0 ? Number(parent.yieldFactor) : 1)
+            * (1 + Number(parent.scrapFactor || 0) / 100),
         };
       });
       const totalParentPlanQty = parentDetails.reduce((sum, parent) => sum + Number(parent.parentPlanQty || 0), 0);
+      row.parentPlanQty = totalParentPlanQty;
+      row.parentPlanParents = parentDetails;
       if (totalParentPlanQty <= 0) {
-        row.parentPlanQty = totalParentPlanQty;
-        row.parentPlanNote = "Parent production plan is 0";
-        row.parentPlanParents = parentDetails;
+        row.parentPlanNote = `Forecast ${monthSlots[1].monthLabel} pada parent BOM kosong atau 0`;
+      }
+    }
+    const focusMonthLabel = monthSlots[1].monthLabel;
+    for (const row of finalRows) {
+      if (Number(row.months?.n || 0) > 0) continue;
+      const fullDemand = Number(row.fullDemandMonths?.n || 0);
+      const parents = Array.isArray(row.parentPlanParents) ? row.parentPlanParents : [];
+      row.skipDataWarnings = Number(row.snp || 0) > 0
+        ? []
+        : ["SNP / Pack Qty belum diisi atau bernilai 0. SNP adalah data master dan tidak menjadi pengali kalkulasi BOM."];
+      if (fullDemand > 0 && supplierKey && Number(row.supplierShareRatio || 0) <= 0) {
+        row.skipReasonCode = "supplier_not_allocated";
+        row.skipReason = `Forecast BOM total ${roundQuantity(fullDemand, 2)} tersedia, tetapi alokasi untuk ${supplierInfo.name} adalah 0%. Periksa Master Item > Supplier dan persentase alokasinya.`;
+      } else if (fullDemand <= 0 && parents.length === 0) {
+        row.skipReasonCode = "no_active_bom_parent";
+        row.skipReason = `Item tidak memiliki relasi parent pada BOM yang aktif per ${getTodayDateOnly()}. Periksa struktur BOM dan tanggal efektif revisinya.`;
+      } else if (fullDemand <= 0 && parents.every((parent) => Number(parent.parentPlanQty || 0) <= 0)) {
+        row.skipReasonCode = "parent_forecast_empty";
+        const parentStatus = parents.map((parent) => {
+          const label = `${parent.parentCode}${parent.parentName ? ` - ${parent.parentName}` : ""}`;
+          return `${label}: ${parent.parentForecastStatus === "missing" ? "forecast tidak tersedia" : "forecast 0"}`;
+        }).join("; ");
+        row.skipReason = `Forecast ${focusMonthLabel} pada seluruh parent BOM kosong atau 0 (${parentStatus}). Isi/perbarui forecast parent untuk periode ini, lalu hitung ulang.`;
+      } else if (fullDemand <= 0 && parents.some((parent) => Number(parent.quantity || 0) <= 0)) {
+        row.skipReasonCode = "bom_quantity_invalid";
+        row.skipReason = "Forecast parent tersedia, tetapi Qty pada relasi BOM item ini 0 atau tidak valid. Perbaiki Qty komponen pada BOM aktif, lalu hitung ulang.";
+      } else {
+        row.skipReasonCode = "bom_component_not_calculated";
+        row.skipReason = "Qty item tetap 0 meskipun memiliki parent BOM. Periksa forecast parent, Qty dan Yield BOM, kategori item (harus komponen leaf), serta mapping/alokasi supplier.";
       }
     }
 
-    res.json({
+    const documentKey = String(supplierInfo.code || "ALL").trim().toUpperCase();
+    const documents = await getPrlDocuments({ year, monthKey, suppliers: [supplierInfo] });
+    return {
+      ...documents[documentKey],
       year,
       monthKey,
       monthLabel: monthSlots[1].monthLabel,
       supplier: supplierInfo,
       monthSlots,
-      documentNumber: buildPrlForecastDocumentNumber(supplierInfo.code, monthKey, year, 1),
       printDate: formatDateOnlyLocal(now),
       workingDays: monthSlots[1].workingDays,
       rows: finalRows,
-    });
+    };
+};
+
+const getPrlForecastHash = (report) => crypto.createHash("sha256").update(JSON.stringify({
+  pdfFormatVersion: 2,
+  documentNumber: report.documentNumber,
+  supplier: [report.supplier.code, report.supplier.name],
+  months: report.monthSlots.map((slot) => [slot.year, slot.monthKey, slot.workingDays]),
+  rows: report.rows.map((row) => [
+    row.itemCode, row.partNo, row.description, row.model, row.snp, row.uom, row.typePack,
+    row.qtyDayMinusOne, row.qtyDayCurrent, row.weekI, row.weekII, row.weekIII, row.weekIV, row.months,
+  ]).sort((left, right) => String(left[0]).localeCompare(String(right[0]))),
+})).digest("hex");
+
+const getPrlEmailState = (forecastHash, lastSent) => ({
+  forecastHash,
+  status: !lastSent ? "unsent" : lastSent.forecast_hash === forecastHash ? "sent" : "revision",
+  sentAt: lastSent?.sent_at || null,
+  sentTo: lastSent?.sent_to || "",
+  sendCount: lastSent?.send_count || 0,
+});
+
+app.get("/api/prl/forecast-preview", authenticate, requirePrlForecastPreviewAccess, async (req, res) => {
+  const now = new Date();
+  const year = Number(req.query.year) || now.getFullYear();
+  const requestedMonthKey = String(req.query.month || PRL_MONTH_KEYS[now.getMonth()] || "jul").trim().toLowerCase();
+  const monthKey = PRL_MONTH_KEYS.includes(requestedMonthKey) ? requestedMonthKey : PRL_MONTH_KEYS[now.getMonth()];
+  const supplierRaw = String(req.user?.role === "supplier" ? req.user?.supplierId : req.query.supplier || "").trim();
+  try {
+    const report = await buildPrlForecastPreview({ year, monthKey, supplierRaw, now, userId: req.user?.id });
+    if (req.query.includeEmailStatus === "1" && supplierRaw && req.user?.role !== "supplier"
+      && (req.user?.role === "admin" || req.user?.permissions?.prlProcess)) {
+      const sentResult = await pool.query(
+        "select * from prl_supplier_email_status where supplier_id = $1 and period_year = $2 and period_month = $3",
+        [report.supplier.code, year, monthKey],
+      );
+      report.email = getPrlEmailState(getPrlForecastHash(report), sentResult.rows[0]);
+    }
+    res.json(report);
   } catch (error) {
+    if (req.query.recordFailure === "1" && req.user?.role !== "supplier") {
+      await recordPrlActivity(pool, req, {
+        operation: "forecast", year, month: monthKey, supplier: supplierRaw || null,
+        httpStatus: 500, message: error.message,
+      }).catch((logError) => console.error("Gagal menyimpan riwayat forecast PRL:", logError));
+    }
     res.status(500).json({ error: error.message });
+  }
+});
+
+app.post("/api/prl/documents", authenticate, requirePermission("viewPrl"), requireNotSupplier, async (req, res) => {
+  const year = Number(req.body?.year);
+  const monthKey = String(req.body?.month || "").trim().toLowerCase();
+  const suppliers = req.body?.suppliers;
+  if (!Number.isInteger(year) || year < 2000 || year > 9999 || !PRL_MONTH_KEYS.includes(monthKey)
+    || !Array.isArray(suppliers) || !suppliers.length || suppliers.length > 2000
+    || suppliers.some((supplier) => typeof supplier?.code !== "string" || !supplier.code.trim() || supplier.code.length > 128)) {
+    return res.status(400).json({ error: "Periode dan daftar supplier PRL tidak valid." });
+  }
+  try {
+    const issuer = req.user?.fullName || req.user?.username || `Pengguna #${req.user.id}`;
+    return res.json(await getPrlDocuments({ year, monthKey, suppliers, issuer }));
+  } catch (error) {
+    console.error("Gagal menyiapkan nomor dokumen PRL:", error.code || error.name);
+    return res.status(500).json({ error: "Nomor dokumen PRL gagal disiapkan." });
+  }
+});
+
+app.post("/api/prl/send-pdf-email", authenticate, requirePermission("prlProcess"), requireNotSupplier, async (req, res) => {
+  const supplier = String(req.body?.supplier || "").trim();
+  const year = Number(req.body?.year);
+  const monthKey = String(req.body?.month || "").trim().toLowerCase();
+  const forecastHash = String(req.body?.forecastHash || "");
+  const pdfBase64 = String(req.body?.pdfBase64 || "");
+  if (!supplier || !Number.isInteger(year) || year < 2000 || year > 9999
+    || !PRL_MONTH_KEYS.includes(monthKey) || !/^[a-f0-9]{64}$/.test(forecastHash)) {
+    return res.status(400).json({ error: "Supplier, periode, dan versi preview PRL wajib diisi." });
+  }
+  const pdfBuffer = Buffer.from(pdfBase64, "base64");
+  if (pdfBuffer.length > 15 * 1024 * 1024 || pdfBuffer.subarray(0, 5).toString() !== "%PDF-") {
+    return res.status(400).json({ error: "Lampiran harus PDF dan maksimal 15 MB." });
+  }
+  let client;
+  let acceptedBySmtp = false;
+  try {
+    const vendorResult = await pool.query("select id, name, email from master_vendors where id = $1", [supplier]);
+    const vendor = vendorResult.rows[0];
+    if (!vendor) throw createHttpError(404, "Supplier tidak ditemukan di Master Supplier.");
+    const to = parseEmailRecipients(vendor.email);
+    if (!to.length) throw createHttpError(409, "Email penerima belum diisi di Master Supplier.");
+    if (to.some((address) => !isValidEmailRecipient(address))) {
+      throw createHttpError(400, "Format email di Master Supplier tidak valid.");
+    }
+    const report = await buildPrlForecastPreview({
+      year, monthKey, supplierRaw: vendor.id, now: new Date(), userId: req.user?.id,
+    });
+    if (getPrlForecastHash(report) !== forecastHash) {
+      throw createHttpError(409, "Forecast PRL sudah berubah. Muat ulang preview sebelum mengirim email.");
+    }
+    if (!report.rows.length) throw createHttpError(409, "Tidak ada data forecast PRL untuk dikirim.");
+    const previewUrl = await publishSupplierPdf(pool, pdfBuffer, `${report.documentNumber}.pdf`);
+
+    client = await pool.connect();
+    await client.query("begin");
+    const key = [vendor.id, year, monthKey];
+    const lock = await client.query("select pg_try_advisory_xact_lock(hashtext($1)) as acquired", [`prl-email:${key.join(":")}`]);
+    if (!lock.rows[0]?.acquired) throw createHttpError(409, "Email PRL untuk supplier dan periode ini sedang dikirim.");
+    const previous = await client.query(
+      "select * from prl_supplier_email_status where supplier_id = $1 and period_year = $2 and period_month = $3",
+      key,
+    );
+    const lastSent = previous.rows[0];
+    const state = getPrlEmailState(forecastHash, lastSent);
+    if (state.status === "sent" && (req.body?.resend !== true || Number(req.body?.sendCount) !== state.sendCount)) {
+      throw createHttpError(409, "Versi PRL ini sudah dikirim. Muat ulang preview untuk mengirim kembali.");
+    }
+    const isRevision = state.status === "revision";
+    const senderLabel = req.user?.username ? `PPIC - ${req.user.username}` : "PPIC";
+    const mail = buildSupplierDocumentEmail({
+      supplier: vendor.name || vendor.id, title: isRevision ? "Revisi PRL" : "Part Requirement List",
+      details: [["Nomor PRL", report.documentNumber], ["Periode", report.monthLabel]],
+      previewUrl, sender: senderLabel,
+      instruction: isRevision
+        ? "Mohon gunakan revisi PRL ini sebagai referensi forecast terbaru."
+        : "Silakan buka PRL sebagai referensi forecast periode tertera.",
+    });
+    const sent = await sendHtmlEmail({
+      to,
+      subject: `[${isRevision ? "REVISI PRL" : "PDF PRL"}] ${vendor.name || vendor.id} - ${report.monthLabel}`,
+      senderLabel,
+      connectionTimeout: 15000,
+      ...mail,
+    }, client);
+    if (sent.notice) throw createHttpError(409, sent.notice);
+    if (!sent.sent || sent.smtpStatus !== "accepted") {
+      throw createHttpError(502, sent.smtpStatus === "partial"
+        ? "Sebagian penerima ditolak SMTP. Periksa email di Master Supplier sebelum mengirim kembali."
+        : "SMTP tidak mengonfirmasi pengiriman email PRL.");
+    }
+    acceptedBySmtp = true;
+    const saved = await client.query(
+      `insert into prl_supplier_email_status (supplier_id, period_year, period_month, forecast_hash, sent_to, sent_by)
+       values ($1, $2, $3, $4, $5, $6)
+       on conflict (supplier_id, period_year, period_month) do update
+       set forecast_hash = excluded.forecast_hash, sent_to = excluded.sent_to, sent_by = excluded.sent_by,
+           sent_at = now(), send_count = prl_supplier_email_status.send_count + 1
+       returning *`,
+      [...key, forecastHash, formatEmailRecipients(to), req.user?.id || null],
+    );
+    await client.query("commit");
+    return res.json({ email: getPrlEmailState(forecastHash, saved.rows[0]) });
+  } catch (error) {
+    if (client) await client.query("rollback").catch(() => {});
+    const status = error.statusCode || 502;
+    if (!error.statusCode) console.error("Gagal mengirim email PRL:", error.code || error.name);
+    if (acceptedBySmtp) {
+      return res.status(500).json({ error: "SMTP menerima email PRL, tetapi catatan pengiriman gagal disimpan. Periksa penerimaan sebelum mengirim ulang." });
+    }
+    return res.status(status).json({ error: error.statusCode ? error.message : "Pengiriman atau pencatatan email PRL gagal. Periksa log server." });
+  } finally {
+    client?.release();
   }
 });
 
@@ -31490,11 +32190,11 @@ app.post("/api/prl/import", authenticate, requirePermission("prlImport"), async 
     }));
     const batchResult = await pool.query(
       `
-      insert into prl_import_batches (file_name, total_rows, status, created_by)
-      values ($1, $2, 'processing', $3)
+      insert into prl_import_batches (file_name, total_rows, status, created_by, period_year)
+      values ($1, $2, 'processing', $3, $4)
       returning id
       `,
-      [fileName, normalizedRows.length, req.user?.id || null],
+      [fileName, normalizedRows.length, req.user?.id || null, targetYear],
     );
     batchId = batchResult.rows[0]?.id || null;
 
@@ -31766,7 +32466,7 @@ app.post("/api/prl/import", authenticate, requirePermission("prlImport"), async 
   }
 });
 
-app.get("/api/prl/imports", authenticate, requirePermission("viewPrl"), async (req, res) => {
+app.get(["/api/prl/imports", "/api/prl/history"], authenticate, requirePermission("viewPrl"), async (req, res) => {
   try {
     const limitValue = Number(req.query.limit);
     const resolvedLimit = Number.isFinite(limitValue) && limitValue > 0 ? Math.min(limitValue, 100) : 50;
@@ -31774,6 +32474,12 @@ app.get("/api/prl/imports", authenticate, requirePermission("viewPrl"), async (r
       `
       select
         b.id,
+        b.operation,
+        b.period_year,
+        b.period_month,
+        b.supplier_scope,
+        b.http_status,
+        b.result_summary,
         b.file_name,
         b.total_rows,
         b.inserted_rows,
@@ -31789,9 +32495,11 @@ app.get("/api/prl/imports", authenticate, requirePermission("viewPrl"), async (r
         u.username as created_by_name
       from prl_import_batches b
       left join users u on u.id = b.created_by
+      where ($1::boolean or b.operation = 'import')
       order by b.created_at desc, b.id desc
-      limit ${resolvedLimit}
+      limit $2
       `,
+      [req.path === "/api/prl/history" && req.user?.role !== "supplier", resolvedLimit],
     );
     res.json(result.rows);
   } catch (error) {
@@ -31800,12 +32508,12 @@ app.get("/api/prl/imports", authenticate, requirePermission("viewPrl"), async (r
 });
 
 app.post("/api/prl/release", authenticate, requirePermission("prlProcess"), async (req, res) => {
-  const client = await pool.connect();
+  const { year, month } = req.body || {};
+  const targetYear = Number(year) || new Date().getFullYear();
+  const monthKey = String(month || "").toLowerCase();
+  let client;
   let transactionStarted = false;
   try {
-    const { year, month } = req.body || {};
-    const targetYear = Number(year) || new Date().getFullYear();
-    const monthKey = String(month || "").toLowerCase();
     const allowedMonths = new Set([
       "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
     ]);
@@ -31813,6 +32521,7 @@ app.post("/api/prl/release", authenticate, requirePermission("prlProcess"), asyn
       res.status(400).json({ error: "month tidak valid" });
       return;
     }
+    client = await pool.connect();
     await client.query("begin");
     transactionStarted = true;
     const eligibleResult = await client.query(
@@ -31843,107 +32552,155 @@ app.post("/api/prl/release", authenticate, requirePermission("prlProcess"), asyn
     );
     const eligibleRows = eligibleResult.rows || [];
     const parentEligibleRows = eligibleRows.filter((row) => Boolean(row.is_parent_item) || isPrlParentCandidateType(row.item_type));
-    const alreadyActive = parentEligibleRows.filter((row) => getPrlMonthStatus(row.status, monthKey) === "active").length;
-    const releasableRows = parentEligibleRows.filter((row) => getPrlMonthStatus(row.status, monthKey) !== "active");
-    const zeroQtyReleased = releasableRows.filter((row) => Number(row.month_qty || 0) <= 0).length;
-    const autoDraftReleased = releasableRows.filter((row) => (
-      Number(row.suggested_qty || 0) > 0
-      && (
-        String(row.source_type || "").trim().toLowerCase() === "kanban_request"
-        || String(row.source_ref || "").trim().startsWith(KANBAN_PRL_SOURCE_PREFIX)
-      )
-    )).length;
+    const releasableRows = parentEligibleRows;
+    const failedRows = [];
     let updated = 0;
+    let replaced = 0;
+    let zeroQtyReleased = 0;
+    let autoDraftReleased = 0;
     let seasonalActivated = 0;
-    if (releasableRows.length > 0) {
-      const ids = releasableRows.map((row) => row.id);
-      const result = await client.query(
-        `
-        update prl_records
-        set
-          status = jsonb_set(status, $2, '"active"', true),
-          approved_qty = case
-            when (months ->> $3) ~ '^[0-9]+(\\.[0-9]+)?$'
-              then (months ->> $3)::numeric
-            else 0
-          end,
-          approved_by = $4,
-          approved_at = now(),
-          source_type = case
-            when source_type = 'kanban_request' then 'prl'
-            else source_type
-          end,
-          suggested_qty = case
-            when suggested_qty > 0 then 0
-            else suggested_qty
-          end,
-          due_date = case
-            when suggested_qty > 0 then null
-            else due_date
-          end,
-          priority_score = case
-            when suggested_qty > 0 then 0
-            else priority_score
-          end,
-          updated_at = now()
-        where id = any($1::int[])
-        `,
-        [ids, `{${monthKey}}`, monthKey, req.user?.id || null],
-      );
-      updated = result.rowCount;
-      const positiveItemCodes = Array.from(new Set(
-        releasableRows
-          .filter((row) => Number(row.month_qty || 0) > 0)
-          .map((row) => String(row.item_code || "").trim())
-          .filter(Boolean),
-      ));
-      if (positiveItemCodes.length > 0) {
-        const activationResult = await client.query(
+    let releasedAt = null;
+    for (const row of releasableRows) {
+      const wasActive = getPrlMonthStatus(row.status, monthKey) === "active";
+      let rowSeasonalActivated = 0;
+      await client.query("savepoint prl_release_item");
+      try {
+        const releaseResult = await client.query(
           `
-          update items
+          update prl_records
           set
-            item_status = 'active',
-            inactive_remarks = '',
-            is_seasonal = true,
-            moving_status = 'SEASONAL'::moving_status_enum
-          where code = any($1::text[])
-            and (
-              item_status is distinct from 'active'
-              or coalesce(inactive_remarks, '') <> ''
-              or is_seasonal is distinct from true
-              or moving_status::text is distinct from 'SEASONAL'
-            )
+            status = jsonb_set(coalesce(status, '{}'::jsonb), $2, '"active"', true),
+            approved_qty = case
+              when (months ->> $3) ~ '^[0-9]+(\\.[0-9]+)?$'
+                then (months ->> $3)::numeric
+              else 0
+            end,
+            approved_by = $4,
+            approved_at = now(),
+            source_type = case
+              when source_type = 'kanban_request' then 'prl'
+              else source_type
+            end,
+            suggested_qty = case
+              when suggested_qty > 0 then 0
+              else suggested_qty
+            end,
+            due_date = case
+              when suggested_qty > 0 then null
+              else due_date
+            end,
+            priority_score = case
+              when suggested_qty > 0 then 0
+              else priority_score
+            end,
+            updated_at = now()
+          where id = $1
+          returning approved_at
           `,
-          [positiveItemCodes],
+          [row.id, `{${monthKey}}`, monthKey, req.user?.id || null],
         );
-        seasonalActivated = activationResult.rowCount || 0;
+        if (!releaseResult.rows[0]) throw new Error("Baris PRL tidak ditemukan saat menyimpan rilis.");
+        if (Number(row.month_qty || 0) > 0) {
+          const activationResult = await client.query(
+            `
+            update items
+            set
+              item_status = 'active',
+              inactive_remarks = '',
+              is_seasonal = true,
+              moving_status = 'SEASONAL'::moving_status_enum
+            where code = $1
+              and (
+                item_status is distinct from 'active'
+                or coalesce(inactive_remarks, '') <> ''
+                or is_seasonal is distinct from true
+                or moving_status::text is distinct from 'SEASONAL'
+              )
+            `,
+            [row.item_code],
+          );
+          rowSeasonalActivated = activationResult.rowCount || 0;
+        }
+        await client.query("release savepoint prl_release_item");
+        updated += 1;
+        seasonalActivated += rowSeasonalActivated;
+        if (wasActive) replaced += 1;
+        if (Number(row.month_qty || 0) <= 0) zeroQtyReleased += 1;
+        if (
+          Number(row.suggested_qty || 0) > 0
+          && (
+            String(row.source_type || "").trim().toLowerCase() === "kanban_request"
+            || String(row.source_ref || "").trim().startsWith(KANBAN_PRL_SOURCE_PREFIX)
+          )
+        ) autoDraftReleased += 1;
+        releasedAt = releaseResult.rows[0].approved_at || releasedAt;
+      } catch (rowError) {
+        await client.query("rollback to savepoint prl_release_item");
+        await client.query("release savepoint prl_release_item");
+        failedRows.push({
+          itemCode: String(row.item_code || "").trim(),
+          reason: String(rowError?.message || "Gagal menyimpan rilis item.").slice(0, 500),
+        });
       }
     }
-    const recalculation = parentEligibleRows.length > 0
-      ? await recalculateKanbanFromReleasedPrl(client, {
+    let recalculation = { updated: 0, workingDays: 0 };
+    let kanbanError = "";
+    if (parentEligibleRows.length > 0) {
+      await client.query("savepoint prl_kanban_recalculation");
+      try {
+        recalculation = await recalculateKanbanFromReleasedPrl(client, {
         year: targetYear,
         monthKey,
-      })
-      : { updated: 0, workingDays: await getWorkingDaysForPrlPeriod(client, targetYear, monthKey) };
-    await client.query("commit");
-    transactionStarted = false;
-    res.json({
+        });
+        await client.query("release savepoint prl_kanban_recalculation");
+      } catch (recalculationError) {
+        await client.query("rollback to savepoint prl_kanban_recalculation");
+        await client.query("release savepoint prl_kanban_recalculation");
+        kanbanError = String(recalculationError?.message || "Kalkulasi Kanban gagal.").slice(0, 500);
+        recalculation = { updated: 0, workingDays: await getWorkingDaysForPrlPeriod(client, targetYear, monthKey) };
+      }
+    } else {
+      recalculation.workingDays = await getWorkingDaysForPrlPeriod(client, targetYear, monthKey);
+    }
+    const result = {
       updated,
-      alreadyActive,
+      newlyReleased: Math.max(0, updated - replaced),
+      replaced,
+      alreadyActive: replaced,
       autoDraftReleased,
       zeroQtyReleased,
       seasonalActivated,
       kanbanCalculated: recalculation.updated,
       workingDays: recalculation.workingDays,
       eligible: parentEligibleRows.length,
+      failedRows,
+      failed: failedRows.length,
+      status: failedRows.length === 0 ? "success" : updated > 0 ? "partial" : "failed",
+      releasedAt,
+      kanbanError,
+      kanbanWarnings: Array.isArray(recalculation.bomCycleWarnings) ? recalculation.bomCycleWarnings : [],
+    };
+    await recordPrlActivity(client, req, {
+      operation: "release", year: targetYear, month: monthKey, result,
     });
+    await client.query("commit");
+    transactionStarted = false;
+    res.json(result);
   } catch (error) {
     if (transactionStarted) {
-      await client.query("rollback");
+      await client.query("rollback").catch((rollbackError) => {
+        client.release(rollbackError);
+        client = null;
+        console.error("Gagal membatalkan transaksi rilis PRL:", rollbackError);
+      });
     }
+    await recordPrlActivity(client || pool, req, {
+      operation: "release", year: targetYear, month: monthKey,
+      httpStatus: 500, message: error.message,
+    }).catch((logError) => console.error("Gagal menyimpan riwayat rilis PRL:", logError));
     res.status(500).json({ error: error.message });
   } finally {
-    client.release();
+    client?.release();
   }
 });
 
@@ -32361,6 +33118,17 @@ app.delete("/api/master/categories/:code", authenticate, requireManageMaster, as
   }
 });
 
+const resolveVendorSupplyCategory = async ({ supplyCategory, sspCustomerId }) => {
+  const category = String(supplyCategory || "").trim().toUpperCase();
+  if (!category) return { category: null, customerId: null };
+  if (category !== "SSP") throw createHttpError(400, "Kategori supplier tidak valid.");
+  const customerId = String(sspCustomerId || "").trim();
+  if (!customerId) throw createHttpError(400, "Customer wajib dipilih untuk kategori SSP.");
+  const customer = await pool.query("select id from master_customers where id = $1", [customerId]);
+  if (!customer.rows.length) throw createHttpError(400, "Customer SSP tidak ditemukan di Master Customer.");
+  return { category, customerId };
+};
+
 app.post("/api/master/vendors", authenticate, requireManageVendors, async (req, res) => {
   try {
     const { id, name, type, role, email, leadTimeDays, dailyCapacityQty, daily_capacity_qty, cycle, rit, deliveryTime, deliverySchedule, delivery_schedule } = req.body || {};
@@ -32382,14 +33150,15 @@ app.post("/api/master/vendors", authenticate, requireManageVendors, async (req, 
     const ritValue = ritRaw !== null && ritRaw !== undefined && String(ritRaw).trim() !== "" ? String(ritRaw).trim() : null;
     const deliveryTimeValue = String(deliveryTime || firstSchedule.time || "").trim() || null;
     const dailyCapacityValue = Number(dailyCapacityQty ?? daily_capacity_qty ?? 0) || 0;
+    const supply = await resolveVendorSupplyCategory(req.body || {});
     const result = await pool.query(
-      "insert into master_vendors (id, name, type, role, email, lead_time_days, daily_capacity_qty, cycle, rit, delivery_time, delivery_schedule) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) returning *",
-      [id, name, type, role, normalizedEmail || null, Number(leadTimeDays) || 0, dailyCapacityValue, cycleValue, ritValue, deliveryTimeValue, schedulePayload],
+      "insert into master_vendors (id, name, type, role, email, lead_time_days, daily_capacity_qty, cycle, rit, delivery_time, delivery_schedule, supply_category, ssp_customer_id) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) returning *",
+      [id, name, type, role, normalizedEmail || null, Number(leadTimeDays) || 0, dailyCapacityValue, cycleValue, ritValue, deliveryTimeValue, schedulePayload, supply.category, supply.customerId],
     );
     const row = result.rows[0];
     res.json({ ...row, delivery_schedule: normalizeDeliverySchedule(row?.delivery_schedule) });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    res.status(error.statusCode || 500).json({ error: error.message });
   }
 });
 
@@ -32415,9 +33184,15 @@ app.put("/api/master/vendors/:id", authenticate, requireManageVendors, async (re
     const ritValue = ritRaw !== null && ritRaw !== undefined && String(ritRaw).trim() !== "" ? String(ritRaw).trim() : null;
     const deliveryTimeValue = String(deliveryTime || firstSchedule.time || "").trim() || null;
     const dailyCapacityValue = Number(dailyCapacityQty ?? daily_capacity_qty ?? 0) || 0;
+    const updateSupply = Object.hasOwn(req.body || {}, "supplyCategory");
+    const supply = updateSupply ? await resolveVendorSupplyCategory(req.body) : null;
     const result = await pool.query(
-      "update master_vendors set name = $1, type = $2, role = $3, email = $4, lead_time_days = $5, daily_capacity_qty = $6, cycle = $7, rit = $8, delivery_time = $9, delivery_schedule = $10 where id = $11 returning *",
-      [name, type, role, normalizedEmail || null, Number(leadTimeDays) || 0, dailyCapacityValue, cycleValue, ritValue, deliveryTimeValue, schedulePayload, id],
+      `update master_vendors set name = $1, type = $2, role = $3, email = $4, lead_time_days = $5,
+         daily_capacity_qty = $6, cycle = $7, rit = $8, delivery_time = $9, delivery_schedule = $10,
+         supply_category = case when $12 then $13 else supply_category end,
+         ssp_customer_id = case when $12 then $14 else ssp_customer_id end
+       where id = $11 returning *`,
+      [name, type, role, normalizedEmail || null, Number(leadTimeDays) || 0, dailyCapacityValue, cycleValue, ritValue, deliveryTimeValue, schedulePayload, id, updateSupply, supply?.category ?? null, supply?.customerId ?? null],
     );
     if (result.rows.length === 0) {
       res.status(404).json({ error: "vendor tidak ditemukan" });
@@ -32426,7 +33201,7 @@ app.put("/api/master/vendors/:id", authenticate, requireManageVendors, async (re
     const row = result.rows[0];
     res.json({ ...row, delivery_schedule: normalizeDeliverySchedule(row?.delivery_schedule) });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    res.status(error.statusCode || 500).json({ error: error.message });
   }
 });
 
@@ -33724,9 +34499,15 @@ app.get("/api/master/item-relations", authenticate, requireMasterRead, async (re
 });
 
 
+const masterLocationListSql = `
+  select ml.*, ma.name as area_name
+  from master_locations ml
+  left join master_areas ma on ma.id = ml.area_id
+`;
+
 app.get("/api/master/locations", authenticate, requireMasterRead, async (req, res) => {
   try {
-    const result = await pool.query("select * from master_locations order by id");
+    const result = await pool.query(`${masterLocationListSql} order by ml.id`);
     res.json(result.rows);
   } catch (error) {
     console.error("Failed to load master locations:", error);
@@ -33820,6 +34601,549 @@ app.delete("/api/master/locations/:id", authenticate, requireManageMaster, async
   }
 });
 
+const isPackingAssetId = (value) => Number.isInteger(value) && value > 0 && value <= 2147483647;
+const requirePackingRead = (req, res, next) => {
+  if (req.user?.role === 'supplier') return res.status(403).json({ error: 'Akses aset packing ditolak.' });
+  return next();
+};
+const requirePackingScan = requireAnyPermission('editSchedules', 'production', 'managePackingAssets');
+const managePackingFlow = requireAnyPermission('manageMaster', 'managePackingAssets');
+app.get('/api/packing-assets/flow-standards', authenticate, requirePackingRead, managePackingFlow, async (_req, res) => {
+  try {
+    const [rules, customers, subcons, items, packings] = await Promise.all([
+      listPackingFlowStandards(pool),
+      pool.query('select id, name from master_customers order by name'),
+      pool.query("select id, name from master_vendors where lower(type) like '%subcon%' order by name"),
+      pool.query(`select i.code, i.name, i.type, c.name as category_name, i.unit from items i
+        left join master_categories c on c.code=i.type where lower(coalesce(i.item_status,'active'))='active'
+        and i.code not ilike 'TEST-%' order by i.code`),
+      pool.query('select code, name from master_packings order by name'),
+    ]);
+    res.json({ rules, customers: customers.rows, subcons: subcons.rows, packings: packings.rows,
+      items: items.rows.map((row) => ({ ...row, category: packingCategory(row.type, row.category_name) })) });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+app.get('/api/packing-assets/flow-standards/match', authenticate, requirePackingRead, async (req, res) => {
+  const flow = String(req.query.flow ?? '');
+  if (!['internal', 'customer', 'subcon'].includes(flow)) return res.status(400).json({ error: 'Alur packing tidak valid.' });
+  try {
+    res.json({ rules: await listPackingFlowStandards(pool, flow, String(req.query.partner ?? '').trim()) });
+  } catch (error) {
+    res.status(error.statusCode || 500).json({ error: error.message });
+  }
+});
+app.put('/api/packing-assets/flow-standards', authenticate, requirePackingRead, managePackingFlow, async (req, res) => {
+  try {
+    await savePackingFlowStandard(pool, req.body, req.user.id);
+    res.json({ ok: true });
+  } catch (error) {
+    res.status(error.statusCode || (error.code === '23503' ? 400 : 500)).json({ error: error.code === '23503' ? 'Part atau tipe packing tidak ditemukan.' : error.message });
+  }
+});
+const loadActivePackingAsset = async (db, assetId) => {
+  const { assets: [asset] } = await listPackingAssets(db, { assetId });
+  return asset;
+};
+
+app.get('/api/packing-assets/outside', authenticate, requirePackingRead, async (req, res) => {
+  const assetId = req.query.assetId == null ? null : Number(req.query.assetId);
+  if (assetId !== null && !isPackingAssetId(assetId)) return res.status(400).json({ error: 'Kode aset tidak valid.' });
+  try {
+    if (req.query.summary === '1') return res.json({ destinations: await summarizePackingOutside(pool) });
+    res.json({ assets: await listPackingOutside(pool, assetId) });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.get('/api/packing-assets/types', authenticate, requirePackingRead, async (_req, res) => {
+  try {
+    const { rows } = await pool.query('select code, name from master_packings order by name, code');
+    res.json({ packings: rows });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.post('/api/packing-assets/outside/return', authenticate, requirePackingRead, requireAnyPermission('editSchedules', 'managePackingAssets'), async (req, res) => {
+  const { assetId, dispatchLineId, locationId, condition } = req.body ?? {};
+  if (!isPackingAssetId(assetId) || !isPackingAssetId(dispatchLineId) || typeof locationId !== 'string' || !locationId.trim()
+    || !['good', 'damaged', 'unchecked'].includes(condition)) {
+    return res.status(400).json({ error: 'Pilih aset, lokasi penerimaan, dan kondisi.' });
+  }
+  let client;
+  try {
+    client = await pool.connect();
+    await client.query('begin');
+    await returnPackingAsset(client, { assetId, dispatchLineId, locationId: locationId.trim(), condition, userId: req.user.id });
+    await client.query('commit');
+    res.json({ ok: true });
+  } catch (error) {
+    if (client) await client.query('rollback').catch(() => {});
+    res.status(error.statusCode || 500).json({ error: error.message });
+  } finally {
+    client?.release();
+  }
+});
+
+const resolvePackingKanban = async (client, raw) => {
+  const fields = parseDelimitedQrPayload(raw);
+  const token = extractKanbanIdToken(fields.kanbanId || fields.kanban_id || fields.kanban || fields.cardUid || fields.card_uid || raw.split('|')[0]);
+  const existing = await client.query(`
+    select card_uid as id, item_code from kanban_cards where lower(card_uid) = lower($1)
+    union all
+    select kanban_id as id, item_code from kanban_process_cards where lower(kanban_id) = lower($1)
+    limit 1
+  `, [token]);
+  if (existing.rowCount) return { id: existing.rows[0].id.toUpperCase(), itemCode: existing.rows[0].item_code };
+  const config = await getMasterConfigRow(client);
+  const itemCode = parsePackingKanbanItemCode(token, config?.kanban_id_format);
+  if (!itemCode) return null;
+  const result = await client.query('select code from items where lower(code) = lower($1) limit 1', [itemCode]);
+  return result.rowCount ? { id: token.toUpperCase(), itemCode: result.rows[0].code } : null;
+};
+
+app.get('/api/packing-assets/scan/locations', authenticate, requirePackingRead, requirePackingScan, async (_req, res) => {
+  try {
+    const { rows } = await pool.query(`${masterLocationListSql} where ml.id not ilike $1 order by ml.id`, ['LOC-XLSX-%']);
+    res.json(rows);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.get('/api/packing-assets/:id/history', authenticate, requirePackingRead, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!isPackingAssetId(id)) return res.status(400).json({ error: 'Kode aset tidak valid.' });
+    const asset = await loadActivePackingAsset(pool, id);
+    if (!asset) return res.status(404).json({ error: 'Aset packing aktif tidak ditemukan.' });
+    const [history, outside, standards] = await Promise.all([
+      getPackingAssetHistory(pool, id), asset.dispatch_line_id ? listPackingOutside(pool, id) : [],
+      asset.item_code && !asset.dispatch_line_id ? listPackingFlowStandards(pool, 'internal', '', asset.item_code) : [],
+    ]);
+    res.json({ asset, history, outside: outside[0] ?? null, standard: standards[0] ?? null });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.post('/api/packing-assets/:id/movements', authenticate, requirePackingRead, requirePackingScan, async (req, res) => {
+  const assetId = Number(req.params.id);
+  const { action, requestId, version } = req.body || {};
+  const locationId = String(req.body?.locationId || '').trim();
+  const scannedKanban = String(req.body?.kanban || '').trim();
+  if (!isPackingAssetId(assetId) || !['fill', 'move', 'empty'].includes(action)
+    || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(requestId)
+    || !Number.isInteger(version) || version < 0
+    || (action === 'move' && !locationId)
+    || (action === 'fill' && (!scannedKanban || scannedKanban.length > 500))) {
+    return res.status(400).json({ error: 'Lengkapi kode aset dan data operasi packing.' });
+  }
+  let client;
+  try {
+    client = await pool.connect();
+    await client.query('begin');
+    const kanban = action === 'fill' ? await resolvePackingKanban(client, scannedKanban) : null;
+    if (action === 'fill' && !kanban) {
+      await client.query('rollback');
+      return res.status(400).json({ error: 'Kartu Kanban tidak dikenali. Pindai QR kartu Kanban atau ketik ID kartunya.' });
+    }
+    await recordPackingMovement(client, { assetId, requestId, action, locationId, kanban, version, userId: req.user.id });
+    const asset = await loadActivePackingAsset(client, assetId);
+    const history = await getPackingAssetHistory(client, assetId);
+    const standards = asset?.item_code ? await listPackingFlowStandards(client, 'internal', '', asset.item_code) : [];
+    await client.query('commit');
+    res.json({ asset, history, standard: standards[0] ?? null });
+  } catch (error) {
+    if (client) await client.query('rollback').catch(() => {});
+    res.status(error.statusCode || 500).json({ error: error.message });
+  } finally {
+    client?.release();
+  }
+});
+
+const packingAssetForm = (body) => ({
+  packingCode: String(body?.packingCode ?? '').trim(),
+  locationId: String(body?.locationId ?? '').trim() || null,
+  source: body?.source,
+  condition: body?.condition ?? null,
+});
+const isPackingAssetFormValid = ({ packingCode, locationId, source, condition }) => (
+  packingCode && ['opening', 'purchase'].includes(source) && (source === 'opening' || locationId)
+  && (condition === null || ['good', 'damaged', 'unchecked'].includes(condition))
+);
+
+app.get("/api/packing-assets", authenticate, requireNotSupplier, async (req, res) => {
+  try {
+    if (req.query.grouped === '1') return res.json({ groups: await listPackingAssetTypes(pool) });
+    const query = String(req.query.asset || '').trim();
+    const assetMatch = /^(?:PKA-)?([1-9]\d{0,9})$/i.exec(query);
+    const assetId = assetMatch ? Number(assetMatch[1]) : null;
+    const before = req.query.before == null ? null : Number(req.query.before);
+    if ((query && !isPackingAssetId(assetId)) || (before !== null && !isPackingAssetId(before))) {
+      return res.status(400).json({ error: 'Kode aset atau halaman tidak valid.' });
+    }
+    const packingCode = String(req.query.packingCode || '').trim() || null;
+    res.json(await listPackingAssets(pool, { before, assetId, packingCode }));
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+const loadPlanningBomEdges = (db, asOfDate) => db.query(`
+  with active_headers as (
+    select distinct on (lower(h.parent_code)) h.id, h.parent_code
+    from master_bom_headers h
+    where coalesce(h.effective_start_date, h.effective_date, h.created_at::date, current_date) <= $1::date
+      and (h.effective_end_date is null or h.effective_end_date >= $1::date)
+    order by lower(h.parent_code), h.revision_no desc nulls last,
+      coalesce(h.effective_start_date, h.effective_date, h.created_at::date, current_date) desc,
+      h.created_at desc, h.id desc
+  )
+  select h.parent_code, b.child_code, b.quantity, b.yield_factor, b.scrap_factor
+  from active_headers h join master_bom b on b.header_id = h.id
+`, [asOfDate]);
+
+app.get('/api/packing-assets/requirements', authenticate, requireNotSupplier, requirePermission('viewPrl'), async (req, res) => {
+  const period = String(req.query.period ?? '');
+  if (!/^[1-9]\d{3}-(0[1-9]|1[0-2])$/.test(period)) return res.status(400).json({ error: 'Pilih periode PRL yang valid.' });
+  const [year, month] = period.split('-').map(Number);
+  const monthKey = PRL_MONTH_KEYS[month - 1];
+  const asOfDate = `${period}-01`;
+  try {
+    const [workingDays, itemResult, bomResult, stock] = await Promise.all([
+      getWorkingDaysForPrlPeriod(pool, year, monthKey),
+      pool.query(packingPlanningItemsSql, [year, monthKey]),
+      loadPlanningBomEdges(pool, asOfDate),
+      listPackingAssetTypes(pool),
+    ]);
+    const direct = new Set(itemResult.rows.filter((row) => Number(row.monthly_qty) > 0 && !hasPackingUnitMismatch(row)).map((row) => row.code));
+    const childrenByParent = new Map();
+    for (const edge of bomResult.rows) {
+      if (direct.has(edge.child_code)) continue;
+      if (!childrenByParent.has(edge.parent_code)) childrenByParent.set(edge.parent_code, []);
+      childrenByParent.get(edge.parent_code).push(edge);
+    }
+    const roots = itemResult.rows.filter((row) => direct.has(row.code))
+      .map((row) => ({ item_code: row.code, prl_qty: row.monthly_qty }));
+    const skippedEdges = new Set();
+    const bomDemand = await resolveKanbanBomDemandMap(pool, roots, asOfDate, {
+      childrenByParent, includeIntermediate: true,
+      onCycle: (parent, child) => skippedEdges.add(JSON.stringify([parent, child])),
+    });
+    res.json({ period, workingDays, skippedBomEdgeCount: skippedEdges.size, ...calculatePackingPlan(itemResult.rows, bomDemand, stock, workingDays) });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.put('/api/packing-assets/requirements/cycle', authenticate, requireNotSupplier, requirePermission('managePackingAssets'), async (req, res) => {
+  const { packingCode, days } = req.body ?? {};
+  if (typeof packingCode !== 'string' || !packingCode.trim() ||
+    (days !== null && (typeof days !== 'number' || !Number.isFinite(days) || days <= 0 || days > 365))) {
+    return res.status(400).json({ error: 'Pilih tipe packing dan isi siklus lebih dari 0 sampai 365 hari kerja.' });
+  }
+  try {
+    if (days === null) {
+      await pool.query('delete from packing_planning_cycles where packing_code = $1', [packingCode.trim()]);
+    } else {
+      await pool.query(`
+        insert into packing_planning_cycles (packing_code, cycle_days, updated_by) values ($1,$2,$3)
+        on conflict (packing_code) do update set cycle_days = excluded.cycle_days, updated_by = excluded.updated_by, updated_at = now()
+      `, [packingCode.trim(), days, req.user.id]);
+    }
+    res.json({ ok: true });
+  } catch (error) {
+    if (error.code === '23503') return res.status(400).json({ error: 'Tipe packing tidak ditemukan.' });
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.get('/api/packing-assets/planning-options', authenticate, requireNotSupplier, async (_req, res) => {
+  try {
+    const [packings, items] = await Promise.all([
+      pool.query('select code, name from master_packings order by name, code'),
+      pool.query(`
+        select i.code, i.name, i.unit, i.pack_qty, p.code as packing_code
+        from items i
+        join lateral (
+          select code from master_packings
+          where lower(trim(i.type_pack)) in (lower(code), lower(name))
+          order by (code = i.type_pack) desc, (lower(code) = lower(trim(i.type_pack))) desc, code
+          limit 1
+        ) p on true
+        where i.pack_qty > 0 and i.code not ilike 'TEST-%'
+          and lower(coalesce(i.item_status, 'active')) = 'active'
+        order by i.code
+      `),
+    ]);
+    res.json({ packings: packings.rows, items: items.rows });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.get('/api/packing-assets/part-catalog', authenticate, requirePackingRead, async (_req, res) => {
+  try {
+    const [parts, packings] = await Promise.all([
+      pool.query(`
+        select i.code, i.part_no, i.name, i.unit, i.type as category_code, ct.name as category_name,
+          nullif(trim(i.model), '') as model, m.name as model_name,
+          i.type_pack, i.pack_qty, i.material_form, i.length_mm, i.width_mm, i.thickness_mm, i.diameter_mm,
+          p.code as packing_code, p.name as packing_name, p.specifications
+        from items i
+        left join master_categories ct on ct.code = i.type
+        left join master_models m on m.code = trim(i.model)
+        left join lateral (${planningPackingMatchSql}) p on true
+        where lower(coalesce(i.item_status, 'active')) = 'active' and i.code not ilike 'TEST-%'
+        order by i.code
+      `),
+      pool.query('select code, name, specifications from master_packings order by name, code'),
+    ]);
+    res.json({
+      parts: parts.rows.map((row) => ({ ...row, category: packingCategory(row.category_code, row.category_name) })),
+      packings: packings.rows,
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+const requirePackingProposal = requireAnyPermission('managePackingAssets', 'manageItems', 'manageMaster');
+const reviewPackingProposal = requireAnyPermission('manageItems', 'manageMaster');
+
+app.get('/api/packing-assets/standard-proposals', authenticate, requirePackingRead, requirePackingProposal, async (req, res) => {
+  const status = req.query.status == null ? null : String(req.query.status);
+  const before = req.query.before == null ? null : Number(req.query.before);
+  if ((status !== null && !['pending', 'verified', 'rejected', 'applied'].includes(status)) || (before !== null && !isPackingAssetId(before))) {
+    return res.status(400).json({ error: 'Filter pengajuan tidak valid.' });
+  }
+  try {
+    const { rows } = await pool.query(`
+      select p.*, case when p.applied_at is not null then 'applied' else p.status end as workflow_status,
+        creator.username as creator_name, reviewer.username as reviewer_name, activator.username as activator_name,
+        case when t.id is not null then json_build_object('id',t.id,'packing_code',t.packing_code,'size',t.size_mm,
+          'actual_qty',t.actual_qty,'loaded_kg',t.loaded_kg,'result',t.result,'note',t.note,'has_photo',t.photo is not null,
+          'created_at',t.created_at,'operator',tester.username) end as trial
+      from packing_standard_proposals p
+      left join users creator on creator.id = p.created_by
+      left join users reviewer on reviewer.id = p.reviewed_by
+      left join users activator on activator.id = p.applied_by
+      left join lateral (
+        select * from packing_standard_trials where proposal_id=p.id order by id desc limit 1
+      ) t on true
+      left join users tester on tester.id = t.created_by
+      where ($1::text is null or (case when p.applied_at is not null then 'applied' else p.status end) = $1)
+        and ($2::int is null or p.id < $2)
+      order by p.id desc limit 51
+    `, [status, before]);
+    const proposals = rows.slice(0, 50).map(({ workflow_status, ...row }) => ({ ...row, status: workflow_status }));
+    res.json({ proposals, nextBefore: rows.length > 50 ? proposals.at(-1).id : null });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.get('/api/packing-assets/standard-proposals/options', authenticate, requirePackingRead, requirePackingProposal, async (_req, res) => {
+  try {
+    const { rows } = await pool.query(`
+      select p.code, p.name, p.specifications, coalesce(usage.item_count, 0)::int as item_count
+      from master_packings p
+      left join (
+        select lower(trim(type_pack)) as type_pack, count(*)::int as item_count from items
+        where lower(coalesce(item_status,'active'))='active' and code not ilike 'TEST-%' group by 1
+      ) usage on usage.type_pack = lower(p.code)
+      order by item_count desc, p.name, p.code
+    `);
+    res.json({ packings: rows });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.get('/api/packing-assets/standard-proposals/:id/trials/:trialId/photo', authenticate, requirePackingRead, requirePackingProposal, async (req, res) => {
+  const id = Number(req.params.id);
+  const trialId = Number(req.params.trialId);
+  if (!isPackingAssetId(id) || !isPackingAssetId(trialId)) return res.status(400).json({ error: 'Referensi foto tidak valid.' });
+  try {
+    const { rows: [trial] } = await pool.query('select photo from packing_standard_trials where id=$1 and proposal_id=$2', [trialId, id]);
+    if (!trial?.photo) return res.status(404).json({ error: 'Foto uji muat tidak ditemukan.' });
+    res.json({ photo: `data:image/jpeg;base64,${trial.photo.toString('base64')}` });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.post('/api/packing-assets/standard-proposals', authenticate, requirePackingRead, requirePackingProposal, async (req, res) => {
+  let client;
+  try {
+    client = await pool.connect();
+    await client.query('begin');
+    const proposal = await submitPackingProposal(client, req.body, req.user.id);
+    await client.query('commit');
+    res.status(201).json({ proposal });
+  } catch (error) {
+    if (client) await client.query('rollback').catch(() => {});
+    if (error.code === '23505') return res.status(409).json({ error: 'Part ini sudah mempunyai pengajuan yang menunggu review.' });
+    res.status(error.statusCode || 500).json({ error: error.message });
+  } finally {
+    client?.release();
+  }
+});
+
+app.patch('/api/packing-assets/standard-proposals/:id', authenticate, requirePackingRead, reviewPackingProposal, async (req, res) => {
+  const id = Number(req.params.id);
+  const { status, note, trialId } = req.body ?? {};
+  if (!isPackingAssetId(id) || !['verified', 'rejected'].includes(status) ||
+    (status === 'verified' && !isPackingAssetId(trialId)) ||
+    (note != null && (typeof note !== 'string' || note.length > 800))) {
+    return res.status(400).json({ error: 'Keputusan review tidak valid.' });
+  }
+  return runPackingStandardTransaction(res, async (client) => {
+    await reviewPackingStandard(client, { id, status, note: note?.trim() || null, trialId, userId: req.user.id });
+    return { ok: true };
+  });
+});
+
+async function runPackingStandardTransaction(res, run, afterCommit) {
+  let client;
+  try {
+    client = await pool.connect();
+    await client.query('begin');
+    const result = await run(client);
+    await client.query('commit');
+    afterCommit?.();
+    res.json(result);
+  } catch (error) {
+    if (client) await client.query('rollback').catch(() => {});
+    res.status(error.statusCode || 500).json({ error: error.message });
+  } finally {
+    client?.release();
+  }
+}
+
+app.post('/api/packing-assets/standard-proposals/:id/trials', authenticate, requirePackingRead, requirePackingProposal, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!isPackingAssetId(id)) return res.status(400).json({ error: 'Pengajuan tidak valid.' });
+  let photo = null;
+  if (req.body?.photo != null) {
+    const maxBytes = 4 * 1024 * 1024;
+    const encoded = req.body.photo;
+    const match = typeof encoded === 'string' && encoded.length <= Math.ceil(maxBytes / 3) * 4 + 32
+      && /^data:image\/(?:jpeg|png|webp);base64,([A-Za-z0-9+/]+=*)$/.exec(encoded);
+    if (!match) return res.status(400).json({ error: 'Gunakan foto JPG, PNG, atau WebP maksimal 4 MB.' });
+    try {
+      const source = Buffer.from(match[1], 'base64');
+      const image = sharp(source, { limitInputPixels: 30_000_000 });
+      const meta = await image.metadata();
+      if (source.length > maxBytes || !['jpeg', 'png', 'webp'].includes(meta.format)) throw new Error('invalid image');
+      photo = await image.rotate().resize({ width: 1600, height: 1600, fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 82 }).toBuffer();
+    } catch {
+      return res.status(400).json({ error: 'Foto tidak dapat dibaca. Gunakan JPG, PNG, atau WebP maksimal 4 MB.' });
+    }
+  }
+  return runPackingStandardTransaction(res, async (client) =>
+    ({ trial: await savePackingTrial(client, id, req.body, photo, req.user.id) }));
+});
+
+app.post('/api/packing-assets/standard-proposals/:id/apply', authenticate, requirePackingRead, reviewPackingProposal, async (req, res) => {
+  const id = Number(req.params.id);
+  const { trialId } = req.body ?? {};
+  if (!isPackingAssetId(id) || !isPackingAssetId(trialId)) return res.status(400).json({ error: 'Pengajuan atau hasil uji tidak valid.' });
+  return runPackingStandardTransaction(res,
+    (client) => applyPackingStandard(client, { id, trialId, userId: req.user.id }), clearScheduleCache);
+});
+
+app.get("/api/packing-assets/options", authenticate, requireNotSupplier, requireAnyPermission("manageItems", "managePackingAssets"), async (_req, res) => {
+  try {
+    const [packings, locations] = await Promise.all([
+      pool.query("select code, name from master_packings order by name, code"),
+      pool.query(`${masterLocationListSql} order by ml.id`),
+    ]);
+    res.json({ packings: packings.rows, locations: locations.rows });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.post("/api/packing-assets", authenticate, requireNotSupplier, requireAnyPermission("manageItems", "managePackingAssets"), async (req, res) => {
+  try {
+    const form = packingAssetForm(req.body);
+    const quantity = req.body?.quantity;
+    const batchKey = String(req.body?.batchKey ?? '').trim();
+    const limit = form.source === 'opening' && !form.locationId ? 10000 : 100;
+    if (!isPackingAssetFormValid(form)
+      || !Number.isInteger(quantity) || quantity < 1 || quantity > limit
+      || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(batchKey)) {
+      return res.status(400).json({ error: `Isi tipe packing, sumber, kondisi, dan jumlah 1–${limit} unit. Pembelian memerlukan lokasi fisik.` });
+    }
+    const assets = await registerPackingAssets(pool, { ...form, condition: form.condition ?? 'unchecked', quantity, batchKey, userId: req.user.id });
+    res.status(201).json({ assets: assets.length > 100 ? assets.slice(0, 1) : assets, registeredCount: assets.length });
+  } catch (error) {
+    const missingReference = error.code === '23503';
+    res.status(error.statusCode || (missingReference ? 400 : 500))
+      .json({ error: missingReference ? 'Tipe packing atau lokasi tidak ditemukan.' : error.message });
+  }
+});
+
+app.post('/api/packing-assets/inspection', authenticate, requireNotSupplier, requirePermission('managePackingAssets'), async (req, res) => {
+  const { assets, condition } = req.body ?? {};
+  const packingCode = String(req.body?.packingCode ?? '').trim();
+  const locationId = String(req.body?.locationId ?? '').trim() || null;
+  if (!Array.isArray(assets) || assets.length < 1 || assets.length > 10000
+    || !packingCode || !['good', 'damaged', 'unchecked'].includes(condition)
+    || assets.some((entry) => !isPackingAssetId(entry?.id) || !Number.isInteger(entry.version) || entry.version < 0)
+    || new Set(assets.map(({ id }) => id)).size !== assets.length) {
+    return res.status(400).json({ error: 'Pilih tipe, kondisi, dan 1–10.000 unit aset yang berbeda.' });
+  }
+  let client;
+  try {
+    client = await pool.connect();
+    await client.query('begin');
+    const result = await inspectPackingAssets(client, { assets, packingCode, condition, locationId, userId: req.user.id });
+    await client.query('commit');
+    res.json(result);
+  } catch (error) {
+    if (client) await client.query('rollback').catch(() => {});
+    res.status(error.statusCode || 500).json({ error: error.message });
+  } finally {
+    client?.release();
+  }
+});
+
+app.put("/api/packing-assets/:id", authenticate, requireNotSupplier, requirePermission("managePackingAssets"), async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const form = packingAssetForm(req.body);
+    if (!isPackingAssetId(id) || !isPackingAssetFormValid(form)) {
+      return res.status(400).json({ error: 'Isi kode aset, tipe packing, lokasi, dan sumber yang valid.' });
+    }
+    if (!await updatePackingAsset(pool, { ...form, id, userId: req.user.id })) {
+      return res.status(409).json({ error: 'Aset tidak aktif atau masih terisi. Baca ulang aset dan kosongkan jika diperlukan.' });
+    }
+    res.json({ ok: true });
+  } catch (error) {
+    const missingReference = error.code === '23503';
+    res.status(missingReference ? 400 : 500).json({ error: missingReference ? 'Tipe packing atau lokasi tidak ditemukan.' : error.message });
+  }
+});
+
+app.delete("/api/packing-assets/:id", authenticate, requireNotSupplier, requirePermission("managePackingAssets"), async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!isPackingAssetId(id)) return res.status(400).json({ error: 'Kode aset tidak valid.' });
+    if (!await archivePackingAsset(pool, { id, userId: req.user.id })) {
+      return res.status(409).json({ error: 'Aset tidak aktif atau masih terisi. Baca ulang aset dan kosongkan jika diperlukan.' });
+    }
+    res.json({ ok: true });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
 app.get("/api/master/packings", authenticate, requireMasterRead, async (req, res) => {
   try {
     const result = await pool.query("select * from master_packings order by code");
@@ -33831,32 +35155,38 @@ app.get("/api/master/packings", authenticate, requireMasterRead, async (req, res
 
 app.post("/api/master/packings", authenticate, requireManageMaster, async (req, res) => {
   try {
-    const { code, name } = req.body || {};
+    const code = String(req.body?.code ?? '').trim();
+    const name = String(req.body?.name ?? '').trim();
     if (!code || !name) {
       res.status(400).json({ error: "code dan name wajib diisi" });
       return;
     }
+    const specifications = normalizePackingSpecifications(req.body?.specifications ?? {});
     const result = await pool.query(
-      "insert into master_packings (code, name) values ($1, $2) returning *",
-      [code, name],
+      "insert into master_packings (code, name, specifications) values ($1, $2, $3::jsonb) returning *",
+      [code, name, JSON.stringify(specifications)],
     );
     res.json(result.rows[0]);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    res.status(error.statusCode || (error.code === '23505' ? 409 : 500))
+      .json({ error: error.code === '23505' ? 'Kode packing sudah terdaftar.' : error.message });
   }
 });
 
 app.put("/api/master/packings/:code", authenticate, requireManageMaster, async (req, res) => {
   try {
-    const { name } = req.body || {};
+    const name = String(req.body?.name ?? '').trim();
     const code = req.params.code;
     if (!code || !name) {
       res.status(400).json({ error: "code dan name wajib diisi" });
       return;
     }
+    const specifications = req.body?.specifications === undefined
+      ? null
+      : JSON.stringify(normalizePackingSpecifications(req.body.specifications));
     const result = await pool.query(
-      "update master_packings set name = $1 where code = $2 returning *",
-      [name, code],
+      "update master_packings set name = $1, specifications = coalesce($3::jsonb, specifications) where code = $2 returning *",
+      [name, code, specifications],
     );
     if (result.rows.length === 0) {
       res.status(404).json({ error: "packing tidak ditemukan" });
@@ -33864,7 +35194,7 @@ app.put("/api/master/packings/:code", authenticate, requireManageMaster, async (
     }
     res.json(result.rows[0]);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    res.status(error.statusCode || 500).json({ error: error.message });
   }
 });
 
@@ -34140,6 +35470,38 @@ app.get("/api/settings/email", authenticate, requireRole("admin"), async (req, r
   }
 });
 
+app.post("/api/settings/email/verify", authenticate, requireRole("admin"), async (req, res) => {
+  let transporter;
+  try {
+    const smtpConfig = await getSmtpConfig(pool);
+    if (!smtpConfig.host || !smtpConfig.user || !smtpConfig.pass) {
+      return res.status(400).json({ error: "Lengkapi dan simpan host, akun, dan kata sandi SMTP terlebih dahulu." });
+    }
+    const nodemailer = (await import("nodemailer")).default;
+    transporter = nodemailer.createTransport({
+      ...getSmtpTransportOptions(smtpConfig),
+      requireTLS: !smtpConfig.secure,
+      connectionTimeout: 8000,
+      greetingTimeout: 8000,
+      socketTimeout: 8000,
+    });
+    await transporter.verify();
+    return res.json({ verified: true });
+  } catch (error) {
+    let message = "Uji SMTP gagal. Periksa pengaturan email pengirim.";
+    if (error.code === "EAUTH" || error.responseCode === 535) {
+      message = "Login SMTP ditolak. Periksa alamat lengkap dan kata sandi kotak email pengirim.";
+    } else if (["ETIMEDOUT", "ECONNECTION", "ECONNREFUSED", "EDNS", "ESOCKET"].includes(error.code)) {
+      message = "Koneksi SMTP gagal. Periksa host, port, enkripsi, dan akses jaringan server aplikasi.";
+    } else if (error.code === "ETLS") {
+      message = "Enkripsi SMTP gagal. Cocokkan port dan mode enkripsi dengan pengaturan penyedia email.";
+    }
+    return res.status(424).json({ error: message });
+  } finally {
+    transporter?.close();
+  }
+});
+
 app.put("/api/settings/email", authenticate, requireRole("admin"), async (req, res) => {
   try {
     const body = req.body || {};
@@ -34396,11 +35758,21 @@ app.post("/api/ai/generate", authenticate, requirePermission("useAI"), async (re
         contents,
         ...(responseMimeType ? { generationConfig: { responseMimeType } } : {}),
       };
-    const aiResponse = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`,
-      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) },
-    );
-    const text = await aiResponse.text();
+    const upstreamDeadline = AbortSignal.timeout(45000);
+    let aiResponse;
+    let text;
+    try {
+      aiResponse = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`,
+        { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload), signal: upstreamDeadline },
+      );
+      text = await aiResponse.text();
+    } catch {
+      const timedOut = upstreamDeadline.aborted;
+      return res.status(timedOut ? 504 : 502).json({
+        error: timedOut ? "Gemini belum merespons dalam 45 detik." : "Koneksi ke Gemini sedang bermasalah.",
+      });
+    }
     let data = null;
     try {
       data = JSON.parse(text);
@@ -37189,6 +38561,21 @@ app.delete("/api/production/drafts/:id", authenticate, requirePermission("produc
   }
 });
 
+app.get("/api/customer-material/sources", authenticate, requireAnyPermission("editSchedules", "production"), async (_req, res) => {
+  try {
+    const result = await pool.query(
+      `select v.id, v.name, v.ssp_customer_id, c.name as customer_name
+       from master_vendors v
+       join master_customers c on c.id = v.ssp_customer_id
+       where v.supply_category = 'SSP'
+       order by v.name, v.id`,
+    );
+    res.json(result.rows);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
 app.get("/api/customer-material/receipts", authenticate, requireAnyPermission("editSchedules", "production"), async (req, res) => {
   try {
     const limitValue = Number(req.query.limit);
@@ -37199,7 +38586,7 @@ app.get("/api/customer-material/receipts", authenticate, requireAnyPermission("e
         r.*,
         i.name as item_name,
         i.type as item_type,
-        i.unit as item_unit,
+        coalesce(r.uom, i.unit) as item_unit,
         u.username as created_by_name,
         coalesce((
           select sum(x.qty)::numeric
@@ -37256,13 +38643,25 @@ app.post("/api/customer-material/receipts", authenticate, requireAnyPermission("
   try {
     const itemCode = String(req.body?.itemCode || "").trim();
     const qty = Number(req.body?.qty);
+    const packageCountInput = req.body?.packageCount;
+    const packageCount = Number(packageCountInput);
     const receivedDate = normalizeDateOnly(req.body?.receivedDate) || getTodayDateOnly();
-    const deliveryNoteNo = String(req.body?.deliveryNoteNo || "").trim() || null;
+    const deliveryNoteNo = String(req.body?.deliveryNoteNo || "").trim();
     const suppliedReceiptNo = String(req.body?.receiptNo || "").trim();
     const notes = String(req.body?.notes || "").trim() || null;
     const autoReconcile = req.body?.autoReconcile !== false;
+    const sourceSupplierId = String(req.body?.sourceSupplierId || "").trim() || null;
     if (!itemCode || !Number.isFinite(qty) || qty <= 0) {
       res.status(400).json({ error: "Item SSP/ISSP dan qty lebih dari 0 wajib diisi." });
+      return;
+    }
+    if (!["number", "string"].includes(typeof packageCountInput)
+      || !Number.isInteger(packageCount) || packageCount < 1 || packageCount > 2147483647) {
+      res.status(400).json({ error: "Jumlah packing wajib berupa bilangan bulat lebih dari 0." });
+      return;
+    }
+    if (!deliveryNoteNo) {
+      res.status(400).json({ error: "NO S.J / DO/ DN wajib diisi." });
       return;
     }
 
@@ -37293,9 +38692,27 @@ app.post("/api/customer-material/receipts", authenticate, requireAnyPermission("
     }
 
     const requestedCustomerId = String(req.body?.customerId || "").trim() || null;
+    let sourceSupplier = null;
+    if (sourceSupplierId) {
+      const sourceResult = await client.query(
+        `select v.id, v.name, v.ssp_customer_id, c.name as customer_name
+         from master_vendors v
+         join master_customers c on c.id = v.ssp_customer_id
+         where v.id = $1 and v.supply_category = 'SSP'`,
+        [sourceSupplierId],
+      );
+      sourceSupplier = sourceResult.rows[0];
+      if (!sourceSupplier) throw createHttpError(400, "Pilih sumber dari Master Supplier berkategori SSP yang sudah terhubung ke customer.");
+      if (requestedCustomerId && requestedCustomerId !== sourceSupplier.ssp_customer_id) {
+        throw createHttpError(409, "Customer sumber supplier berubah. Muat ulang data master dan pilih kembali sumber supplier.");
+      }
+    }
     let customerId = requestedCustomerId || item.customer_id || null;
     let customerName = String(req.body?.customerName || "").trim() || item.mapped_customer_name || null;
-    if (requestedCustomerId) {
+    if (sourceSupplier) {
+      customerId = sourceSupplier.ssp_customer_id;
+      customerName = sourceSupplier.customer_name;
+    } else if (requestedCustomerId) {
       const customerResult = await client.query("select id, name from master_customers where id = $1", [requestedCustomerId]);
       if (customerResult.rows.length === 0) throw createHttpError(400, "Customer tidak ditemukan di Master Referensi.");
       customerId = customerResult.rows[0].id;
@@ -37310,11 +38727,12 @@ app.post("/api/customer-material/receipts", authenticate, requireAnyPermission("
     const receiptResult = await client.query(
       `
       insert into customer_material_receipts
-        (receipt_no, delivery_note_no, customer_id, customer_name, item_code, qty, received_date, batch_no, notes, created_by)
-      values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        (receipt_no, delivery_note_no, customer_id, customer_name, item_code, qty, received_date, batch_no, notes, created_by, source_supplier_id, source_supplier_name, uom, package_count)
+      values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
       returning *
       `,
-      [receiptNo, deliveryNoteNo, customerId, customerName, itemCode, qty, receivedDate, batchNo, notes, req.user?.id || null],
+      [receiptNo, deliveryNoteNo, customerId, customerName, itemCode, qty, receivedDate, batchNo, notes, req.user?.id || null,
+        sourceSupplier?.id ?? null, sourceSupplier?.name ?? null, item.unit || null, packageCount],
     );
     const receipt = receiptResult.rows[0];
     const { productionDate, expiredDate } = await resolveBatchDates(client, itemCode, receivedDate, null);
@@ -38199,17 +39617,58 @@ app.get("/api/production/report", authenticate, requirePermission("production"),
 });
 
 app.delete("/api/schedules/:id", authenticate, requirePermission("deleteRecords"), async (req, res) => {
+  const client = await pool.connect();
   try {
     const id = Number(req.params.id);
     if (!Number.isFinite(id)) {
       res.status(400).json({ error: "id tidak valid" });
       return;
     }
-    await pool.query("delete from schedules where id = $1", [id]);
+    await client.query("begin");
+    const scheduleResult = await client.query(
+      `select id, po_number, item_code, item, received_qty, arrival_date, do_number, dn_id
+       from schedules
+       where id = $1
+       for update`,
+      [id],
+    );
+    if (scheduleResult.rows.length === 0) {
+      await client.query("rollback");
+      res.status(404).json({ error: "Jadwal tidak ditemukan." });
+      return;
+    }
+    const schedule = scheduleResult.rows[0];
+    const downstreamResult = await client.query(
+      `select
+         exists(select 1 from receipt_allocations where schedule_id = $1) as has_allocation,
+         exists(select 1 from receive_note_items where schedule_id = $1) as has_rn_item,
+         exists(select 1 from receive_notes where schedule_id = $1) as has_legacy_rn`,
+      [id],
+    );
+    const downstream = downstreamResult.rows[0] || {};
+    const hasOperationalHistory = Number(schedule.received_qty || 0) > 0
+      || Boolean(schedule.arrival_date)
+      || Boolean(String(schedule.do_number || "").trim())
+      || Boolean(schedule.dn_id)
+      || downstream.has_allocation
+      || downstream.has_rn_item
+      || downstream.has_legacy_rn;
+    if (hasOperationalHistory) {
+      await client.query("rollback");
+      res.status(409).json({
+        error: "Jadwal sudah memiliki DN/RN/penerimaan dan tidak boleh dihapus. Gunakan koreksi transaksi agar riwayat tetap terhubung.",
+      });
+      return;
+    }
+    await client.query("delete from schedules where id = $1", [id]);
+    await client.query("commit");
     clearScheduleCache();
     res.json({ ok: true });
   } catch (error) {
+    await client.query("rollback").catch(() => {});
     res.status(500).json({ error: error.message });
+  } finally {
+    client.release();
   }
 });
 
@@ -38249,6 +39708,7 @@ app.get("/api/subcon/deliveries", authenticate, requirePermission("editSchedules
       )
       select
         d.*,
+        ${packingDocumentSql('subcon_delivery_id', 'd.id')} as packing,
         v.name as vendor_name,
         i.name as item_name,
         i.unit as item_unit,
@@ -38376,6 +39836,7 @@ app.get("/api/subcon/deliveries/open", authenticate, requirePermission("editSche
 app.post("/api/subcon/deliveries", authenticate, requirePermission("editSchedules"), async (req, res) => {
   const client = await pool.connect();
   try {
+    const packing = parsePackingLoad(req.body?.packing);
     const { vendorId, itemCode, qty, deliveryDate, notes } = req.body || {};
     const qtyNumber = Number(qty);
     if (!vendorId || !itemCode || !Number.isFinite(qtyNumber) || qtyNumber <= 0) {
@@ -38432,6 +39893,10 @@ app.post("/api/subcon/deliveries", authenticate, requirePermission("editSchedule
           ],
         );
         const delivery = deliveryResult.rows[0];
+        await dispatchPacking(client, { ...packing, subconDeliveryId: delivery.id, userId: req.user.id });
+        const { rows: [packingResult] } = await client.query(
+          `select ${packingDocumentSql('subcon_delivery_id', '$1')} as packing`, [delivery.id],
+        );
         await client.query(
           `
           insert into subcon_stock_movements
@@ -38448,7 +39913,7 @@ app.post("/api/subcon/deliveries", authenticate, requirePermission("editSchedule
           ],
         );
         await client.query("commit");
-        res.json({ delivery, consumed, warnings });
+        res.json({ delivery: { ...delivery, packing: packingResult.packing }, consumed, warnings });
         return;
       } catch (error) {
         await client.query("rollback");
@@ -38460,7 +39925,7 @@ app.post("/api/subcon/deliveries", authenticate, requirePermission("editSchedule
       }
     }
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    res.status(error.statusCode || 500).json({ error: error.message });
   } finally {
     client.release();
   }
@@ -39174,8 +40639,8 @@ app.get("/api/reports/by-supplier-po", authenticate, requirePermission("viewRepo
               when coalesce(i.pack_qty, 0) <= 0 then 0
               when lower(trim(coalesce(i.unit, rni.unit, ''))) in ('kg', 'kgs', 'kilogram', 'kilograms', 'berat')
                 and not (
-                  coalesce(rni.posted_qty, rni.received_qty, 0) >= (coalesce(i.pack_qty, 0) * 0.75)
-                  and coalesce(rni.posted_qty, rni.received_qty, 0) <= (coalesce(i.pack_qty, 0) * 1.25)
+                  (coalesce(rni.posted_qty, rni.received_qty, 0) / greatest(coalesce(rni.package_count, 1), 1)) >= (coalesce(i.pack_qty, 0) * 0.85)
+                  and (coalesce(rni.posted_qty, rni.received_qty, 0) / greatest(coalesce(rni.package_count, 1), 1)) <= (coalesce(i.pack_qty, 0) * 1.15)
                 ) then 1
               when mod(coalesce(rni.posted_qty, rni.received_qty, 0), i.pack_qty) <> 0 then 1
               else 0
@@ -39290,6 +40755,7 @@ app.get("/api/reports/supplier-performance", authenticate, requirePermission("vi
           coalesce(s.supplier_id, ph.supplier_id, nullif(trim(s.supplier), ''), 'UNKNOWN') as supplier_key,
           coalesce(mv.name, nullif(trim(s.supplier), ''), coalesce(s.supplier_id, ph.supplier_id), 'UNKNOWN') as supplier_name,
           coalesce(nullif(trim(mv.role), ''), 'Schedule') as supplier_role,
+          coalesce(nullif(trim(i.unit), ''), '') as item_unit,
           coalesce(nullif(i.pack_qty, 0), nullif(ks.lot_qty, 0), 0)::numeric as snp
         from schedules s
         left join po_headers ph on ph.po_number = s.po_number
@@ -39396,6 +40862,7 @@ app.get("/api/reports/supplier-performance", authenticate, requirePermission("vi
               'id', id,
               'poNumber', po_number,
               'itemCode', coalesce(item_code, item),
+              'unit', item_unit,
               'snp', snp,
               'requestDate', to_char(request_date, 'YYYY-MM-DD'),
               'arrivalDate', to_char(first_arrival_date, 'YYYY-MM-DD'),
@@ -39438,6 +40905,131 @@ app.get("/api/reports/supplier-performance", authenticate, requirePermission("vi
       `,
       values,
     );
+
+    const receiptDetailResult = await pool.query(
+      `
+      with base as (
+        select s.id
+        from schedules s
+        left join po_headers ph on ph.po_number = s.po_number
+        ${scheduleWhere}
+      ),
+      input_lines as (
+        select
+          rni.id,
+          rni.rn_id,
+          coalesce(nullif(trim(rni.input_group_key), ''), 'line:' || rni.id::text) as input_group_key,
+          rni.item_code,
+          coalesce(nullif(rni.posted_qty, 0), rni.received_qty, 0)::numeric as received_qty,
+          rni.package_count,
+          lower(trim(coalesce(i.unit, rni.unit, ''))) as unit,
+          coalesce(nullif(i.pack_qty, 0), nullif(ks.lot_qty, 0), 0)::numeric as snp,
+          rnh.rn_number,
+          rnh.do_number,
+          rnh.source,
+          coalesce(rni.arrival_date, rnh.document_date, rnh.posted_at::date, rnh.created_at::date) as arrival_date
+        from receive_note_items rni
+        join receive_note_headers rnh on rnh.id = rni.rn_id
+        left join items i on i.code = rni.item_code
+        left join kanban_settings ks on ks.item_code = i.code
+        where rnh.status = 'posted'
+          and rni.line_status = 'posted'
+          and rnh.reversal_of is null
+          and coalesce(rnh.source, '') <> 'REVERSAL'
+          and exists (
+            select 1
+            from receipt_allocations ra_scope
+            join base b on b.id = ra_scope.schedule_id
+            where ra_scope.rn_item_id = rni.id
+          )
+      ),
+      input_groups as (
+        select
+          rn_id,
+          input_group_key,
+          item_code,
+          max(rn_number) as rn_number,
+          max(do_number) as do_number,
+          max(source) as source,
+          max(arrival_date) as arrival_date,
+          max(unit) as unit,
+          max(snp)::numeric as snp,
+          sum(received_qty)::numeric as input_received_qty,
+          max(package_count)::int as package_count
+        from input_lines
+        group by rn_id, input_group_key, item_code
+      ),
+      schedule_groups as (
+        select
+          ra.schedule_id,
+          il.rn_id,
+          il.input_group_key,
+          il.item_code,
+          sum(greatest(coalesce(ra.allocated_qty, 0), 0))::numeric as schedule_received_qty
+        from receipt_allocations ra
+        join base b on b.id = ra.schedule_id
+        join input_lines il on il.id = ra.rn_item_id
+        group by ra.schedule_id, il.rn_id, il.input_group_key, il.item_code
+      )
+      select
+        sg.schedule_id,
+        ig.rn_number,
+        ig.do_number,
+        ig.source,
+        to_char(ig.arrival_date, 'YYYY-MM-DD') as arrival_date,
+        ig.item_code,
+        ig.unit,
+        ig.snp,
+        ig.input_received_qty,
+        sg.schedule_received_qty,
+        ig.package_count
+      from schedule_groups sg
+      join input_groups ig
+        on ig.rn_id = sg.rn_id
+       and ig.input_group_key = sg.input_group_key
+       and ig.item_code = sg.item_code
+      order by ig.arrival_date asc, ig.rn_number asc, ig.input_group_key asc
+      `,
+      values,
+    );
+
+    const receiptDetailsBySchedule = new Map();
+    for (const row of receiptDetailResult.rows || []) {
+      const scheduleId = Number(row.schedule_id || 0);
+      const receivedQty = Number(row.input_received_qty || 0);
+      const scheduleReceivedQty = Number(row.schedule_received_qty || 0);
+      const packageCount = Number(row.package_count || 0);
+      const snp = Number(row.snp || 0);
+      const unit = String(row.unit || '').trim().toLowerCase();
+      const qtyPerPackage = packageCount > 0 ? receivedQty / packageCount : receivedQty;
+      const snpPercent = snp > 0 ? (qtyPerPackage / snp) * 100 : null;
+      const isWeightUnit = ['kg', 'kgs', 'kilogram', 'kilograms', 'berat'].includes(unit);
+      const snpMatch = snp > 0
+        ? (isWeightUnit
+          ? snpPercent >= 85 && snpPercent <= 115
+          : (packageCount > 0
+            ? Math.abs(receivedQty - (snp * packageCount)) < 1e-6
+            : Math.abs(receivedQty % snp) < 1e-6))
+        : null;
+      const detail = {
+        rnNumber: row.rn_number || '',
+        doNumber: row.do_number || '',
+        source: row.source || '',
+        arrivalDate: row.arrival_date || '',
+        itemCode: row.item_code || '',
+        unit: row.unit || '',
+        snp,
+        receivedQty,
+        scheduleReceivedQty,
+        packageCount,
+        qtyPerPackage: Math.round(qtyPerPackage * 1000) / 1000,
+        snpPercent: snpPercent === null ? null : Math.round(snpPercent * 100) / 100,
+        snpMatch,
+      };
+      const rows = receiptDetailsBySchedule.get(scheduleId) || [];
+      rows.push(detail);
+      receiptDetailsBySchedule.set(scheduleId, rows);
+    }
 
     const dnResult = await pool.query(
       `
@@ -39728,8 +41320,8 @@ app.get("/api/reports/supplier-performance", authenticate, requirePermission("vi
           where snp > 0
             and case
               when unit in ('kg', 'kgs', 'kilogram', 'kilograms', 'berat')
-                then (received_qty / greatest(coalesce(package_count, 1), 1)) < (snp * 0.75)
-                  or (received_qty / greatest(coalesce(package_count, 1), 1)) > (snp * 1.25)
+                then (received_qty / greatest(coalesce(package_count, 1), 1)) < (snp * 0.85)
+                  or (received_qty / greatest(coalesce(package_count, 1), 1)) > (snp * 1.15)
               when coalesce(package_count, 0) > 0
                 then received_qty <> (snp * package_count)
               else mod(received_qty, snp) <> 0
@@ -39829,7 +41421,10 @@ app.get("/api/reports/supplier-performance", authenticate, requirePermission("vi
           ratingLabel: rating === 5 ? "Excellent" : rating >= 4 ? "Good" : rating >= 3 ? "Fair" : "Poor",
         },
         monthly,
-        schedules: Array.isArray(row.schedules) ? row.schedules : [],
+        schedules: (Array.isArray(row.schedules) ? row.schedules : []).map((schedule) => ({
+          ...schedule,
+          receipts: receiptDetailsBySchedule.get(Number(schedule.id || 0)) || [],
+        })),
         deliveryNotes: Array.isArray(dn.rows) ? dn.rows : [],
       };
     }).sort((left, right) => Number(right.summary?.weightedScore || 0) - Number(left.summary?.weightedScore || 0));
@@ -39879,6 +41474,90 @@ app.get("/api/reports/supplier-performance", authenticate, requirePermission("vi
 });
 
 const monthKeyByIndex = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+
+app.get("/api/reports/daily-stock-summary", authenticate, requirePermission("viewReport"), async (req, res) => {
+  try {
+    const updatedAt = new Date().toISOString();
+    const [currentYear, currentMonth] = new Intl.DateTimeFormat("sv-SE", {
+      timeZone: "Asia/Jakarta", year: "numeric", month: "2-digit", day: "2-digit",
+    }).format(new Date(updatedAt)).split("-");
+    const period = String(req.query.period || `${currentYear}-${currentMonth}`);
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(period) || Number(period.slice(0, 4)) < 1900) {
+      return res.status(400).json({ error: "Periode PRL tidak valid." });
+    }
+    const year = Number(period.slice(0, 4));
+    const monthKey = PRL_MONTH_KEYS[Number(period.slice(5)) - 1];
+    const [workingDays, itemResult, bomResult] = await Promise.all([
+      getWorkingDaysForPrlPeriod(pool, year, monthKey),
+      pool.query(`
+        with balances as (
+          select item_code, qty_in - qty_out as qty from stock_batches
+          union all
+          select item_code, case when direction = 'in' then qty else -qty end from subcon_stock_movements
+        ), stock as (
+          select item_code, sum(qty) as qty from balances group by item_code
+        )
+        select i.code, i.name,
+          concat_ws(' ', i.type, c.name) as item_type,
+          coalesce(nullif(trim(mp.name), ''), nullif(trim(i.line_production), ''), nullif(trim(ml.line_description), '')) as line,
+          coalesce(nullif(trim(p.name), ''), nullif(trim(i.location_name), ''), nullif(trim(i.location_id), ''), nullif(trim(ml.id), '')) as plant_location,
+          coalesce(s.qty, 0) as stock_qty,
+          case when (pr.months ->> $2) ~ '^[0-9]+([.][0-9]+)?$' then (pr.months ->> $2)::numeric end as prl_qty
+        from items i
+        left join master_categories c on c.code = i.type
+        left join master_processes mp on mp.code = i.line_production
+        left join master_locations ml on ml.id = coalesce(nullif(i.location_id, ''), nullif(mp.work_center, ''))
+        left join master_areas a on a.id = ml.area_id
+        left join master_plants p on p.id = a.plant_id
+        left join stock s on s.item_code = i.code
+        left join prl_records pr on pr.item_code = i.code and pr.year = $1 and pr.status ->> $2 in ('active', 'manual')
+        where i.code not ilike 'TEST-%'
+      `, [year, monthKey]),
+      loadPlanningBomEdges(pool, `${period}-01`),
+    ]);
+    const childrenByParent = new Map();
+    const parentsByChild = new Map();
+    for (const edge of bomResult.rows) {
+      if (!childrenByParent.has(edge.parent_code)) childrenByParent.set(edge.parent_code, []);
+      childrenByParent.get(edge.parent_code).push(edge);
+      if (!parentsByChild.has(edge.child_code)) parentsByChild.set(edge.child_code, new Set());
+      parentsByChild.get(edge.child_code).add(edge.parent_code);
+    }
+    const categoryOf = (type) => {
+      if (/\b(?:cp|child[\s_-]*parts?)\b/i.test(type)) return "CHILD PART";
+      if (/\b(?:fg|finished?[\s_-]*goods?|barang[\s_-]*jadi)\b/i.test(type)) return "FG";
+      return null;
+    };
+    const roots = itemResult.rows.filter((row) => Number(row.prl_qty) > 0 && (
+      categoryOf(row.item_type) === "FG"
+      || (isPrlParentCandidateType(row.item_type) && !parentsByChild.has(row.code))
+      || (categoryOf(row.item_type) === "CHILD PART" && !parentsByChild.has(row.code))
+    )).map((row) => ({ item_code: row.code, prl_qty: row.prl_qty }));
+    const skippedBomEdges = new Set();
+    const bomDemand = await resolveKanbanBomDemandMap(pool, roots, `${period}-01`, {
+      childrenByParent, includeIntermediate: true,
+      onCycle: (parent, child) => skippedBomEdges.add(JSON.stringify([parent, child])),
+    });
+    const rows = itemResult.rows.flatMap((row) => {
+      const category = categoryOf(row.item_type);
+      if (!category) return [];
+      const parents = [...(parentsByChild.get(row.code) || [])].sort();
+      const monthlyDemand = Number(row.prl_qty) || (category === "CHILD PART" ? bomDemand.get(row.code) : 0);
+      return [{
+        category,
+        line: row.line || "Line belum diatur",
+        plantLocation: row.plant_location || "Plant/lokasi belum diatur",
+        uniq: row.code,
+        description: category === "CHILD PART" && parents.length ? parents.join(", ") : row.name,
+        stockQty: Number(row.stock_qty),
+        dailyNeed: monthlyDemand > 0 && workingDays > 0 ? monthlyDemand / workingDays : null,
+      }];
+    });
+    res.json({ period, workingDays, updatedAt, rows, skippedBomEdgeCount: skippedBomEdges.size });
+  } catch (error) {
+    res.status(500).json({ error: error.message || "Gagal memuat Daily Stock Summary." });
+  }
+});
 
 app.get("/api/reports/stock-coverage", authenticate, requirePermission("viewReport"), async (req, res) => {
   try {
@@ -40343,6 +42022,56 @@ app.get("/api/reports/receive-notes", authenticate, requirePermission("viewRepor
   }
 });
 
+// Both PO reports use the same posted receipt allocations and legacy line fallback.
+const masterPoReceiptsCtes = `
+valid_receipts as (
+  select
+    ra.po_number,
+    coalesce(ra.po_line_id, rni.po_line_id, s.po_line_id) as po_line_id,
+    lower(trim(coalesce(ra.item_code, rni.item_code, s.item_code, s.item))) as item_code_key,
+    sum(greatest(coalesce(ra.allocated_qty, 0), 0))::numeric as received_qty,
+    max(coalesce(rni.arrival_date, rnh.document_date, rnh.created_at::date)) as last_received_date,
+    string_agg(distinct rnh.rn_number, ', ' order by rnh.rn_number) as rn_numbers,
+    string_agg(distinct nullif(rnh.do_number, ''), ', ' order by nullif(rnh.do_number, '')) as do_numbers
+  from receipt_allocations ra
+  join receive_note_items rni on rni.id = ra.rn_item_id
+  join receive_note_headers rnh on rnh.id = rni.rn_id
+  left join schedules s on s.id = ra.schedule_id
+  where rnh.status = 'posted'
+    and rnh.reversal_of is null
+    and rni.line_status = 'posted'
+  group by
+    ra.po_number,
+    coalesce(ra.po_line_id, rni.po_line_id, s.po_line_id),
+    lower(trim(coalesce(ra.item_code, rni.item_code, s.item_code, s.item)))
+),
+po_line_receipts as (
+  select
+    pl.id as po_line_id,
+    sum(vr.received_qty)::numeric as received_qty,
+    max(vr.last_received_date) as last_received_date,
+    string_agg(distinct vr.rn_numbers, ', ') as rn_numbers,
+    string_agg(distinct vr.do_numbers, ', ') as do_numbers
+  from po_lines pl
+  join valid_receipts vr
+    on vr.po_number = pl.po_number
+    and (
+      vr.po_line_id = pl.id
+      or (
+        vr.po_line_id is null
+        and vr.item_code_key = lower(trim(pl.item_code))
+        and (
+          select count(*)
+          from po_lines plx
+          where plx.po_number = vr.po_number
+            and lower(trim(plx.item_code)) = vr.item_code_key
+        ) = 1
+      )
+    )
+  group by pl.id
+)
+`;
+
 app.get("/api/reports/master-po", authenticate, requirePermission("viewReport"), async (req, res) => {
   try {
     const startRaw = req.query.start || req.query.start_date || "";
@@ -40399,52 +42128,7 @@ app.get("/api/reports/master-po", authenticate, requirePermission("viewReport"),
 
     const result = await pool.query(
       `
-      with valid_receipts as (
-        select
-          ra.po_number,
-          coalesce(ra.po_line_id, rni.po_line_id, s.po_line_id) as po_line_id,
-          lower(trim(coalesce(ra.item_code, rni.item_code, s.item_code, s.item))) as item_code_key,
-          sum(greatest(coalesce(ra.allocated_qty, 0), 0))::numeric as received_qty,
-          max(coalesce(rni.arrival_date, rnh.document_date, rnh.created_at::date)) as last_received_date,
-          string_agg(distinct rnh.rn_number, ', ' order by rnh.rn_number) as rn_numbers,
-          string_agg(distinct nullif(rnh.do_number, ''), ', ' order by nullif(rnh.do_number, '')) as do_numbers
-        from receipt_allocations ra
-        join receive_note_items rni on rni.id = ra.rn_item_id
-        join receive_note_headers rnh on rnh.id = rni.rn_id
-        left join schedules s on s.id = ra.schedule_id
-        where rnh.status = 'posted'
-          and rnh.reversal_of is null
-          and rni.line_status = 'posted'
-        group by
-          ra.po_number,
-          coalesce(ra.po_line_id, rni.po_line_id, s.po_line_id),
-          lower(trim(coalesce(ra.item_code, rni.item_code, s.item_code, s.item)))
-      ),
-      po_line_receipts as (
-        select
-          pl.id as po_line_id,
-          sum(vr.received_qty)::numeric as received_qty,
-          max(vr.last_received_date) as last_received_date,
-          string_agg(distinct vr.rn_numbers, ', ') as rn_numbers,
-          string_agg(distinct vr.do_numbers, ', ') as do_numbers
-        from po_lines pl
-        join valid_receipts vr
-          on vr.po_number = pl.po_number
-          and (
-            vr.po_line_id = pl.id
-            or (
-              vr.po_line_id is null
-              and vr.item_code_key = lower(trim(pl.item_code))
-              and (
-                select count(*)
-                from po_lines plx
-                where plx.po_number = vr.po_number
-                  and lower(trim(plx.item_code)) = vr.item_code_key
-              ) = 1
-            )
-          )
-        group by pl.id
-      ),
+      with ${masterPoReceiptsCtes},
       schedule_summary as (
         select
           coalesce(po_line_id, 0) as po_line_id,
@@ -40492,13 +42176,19 @@ app.get("/api/reports/master-po", authenticate, requirePermission("viewReport"),
         left join items i on i.code = pl.item_code
         left join master_vendors mv on mv.id = ph.supplier_id
         left join po_line_receipts plr on plr.po_line_id = pl.id
-        left join schedule_summary ss
-          on ss.po_line_id = pl.id
-          or (
-            ss.po_line_id = 0
-            and ss.po_number = pl.po_number
-            and ss.item_code_key = lower(trim(pl.item_code))
-          )
+        left join lateral (
+          select
+            sum(s.schedule_count)::int as schedule_count,
+            sum(s.scheduled_qty) as scheduled_qty,
+            sum(s.schedule_received_qty) as schedule_received_qty
+          from schedule_summary s
+          where s.po_line_id = pl.id
+            or (
+              s.po_line_id = 0
+              and s.po_number = pl.po_number
+              and s.item_code_key = lower(trim(pl.item_code))
+            )
+        ) ss on true
         where ${filters.join(" and ")}
       )
       select *
@@ -40548,6 +42238,181 @@ app.get("/api/reports/master-po", authenticate, requirePermission("viewReport"),
     res.json({ start: startDate || null, end: endDate || null, supplier: supplier || null, status: status || null, summary, rows });
   } catch (error) {
     res.status(500).json({ error: error.message || "Gagal memuat laporan master PO." });
+  }
+});
+
+app.get("/api/reports/incoming-list", authenticate, requirePermission("viewReport"), async (req, res) => {
+  try {
+    const start = normalizeDateOnly(req.query.start);
+    const end = normalizeDateOnly(req.query.end);
+    const supplier = String(req.query.supplier || "").trim();
+    const q = String(req.query.q || "").trim();
+    if (req.query.start && !start) {
+      res.status(400).json({ error: "Format tanggal mulai tidak valid." });
+      return;
+    }
+    if (req.query.end && !end) {
+      res.status(400).json({ error: "Format tanggal akhir tidak valid." });
+      return;
+    }
+    if (start && end && end < start) {
+      res.status(400).json({ error: "Tanggal akhir tidak boleh lebih kecil dari tanggal mulai." });
+      return;
+    }
+
+    const values = [];
+    const allocatedFilters = [];
+    const unallocatedFilters = [];
+    const incomingDateExpr = "coalesce(rni.arrival_date, rnh.document_date, rnh.posted_at::date, rnh.created_at::date)";
+    if (start) {
+      values.push(start);
+      allocatedFilters.push(`${incomingDateExpr} >= $${values.length}::date`);
+      unallocatedFilters.push(`${incomingDateExpr} >= $${values.length}::date`);
+    }
+    if (end) {
+      values.push(end);
+      allocatedFilters.push(`${incomingDateExpr} <= $${values.length}::date`);
+      unallocatedFilters.push(`${incomingDateExpr} <= $${values.length}::date`);
+    }
+    if (supplier) {
+      values.push(supplier);
+      const supplierFilter = `(
+        lower(trim(rnh.supplier)) = lower(trim($${values.length}))
+        or lower(trim(coalesce(mv.name, ''))) = lower(trim($${values.length}))
+      )`;
+      allocatedFilters.push(supplierFilter);
+      unallocatedFilters.push(supplierFilter);
+    }
+    if (q) {
+      values.push(`%${q}%`);
+      allocatedFilters.push(`(
+        coalesce(rnh.do_number, ra.do_number, dn.dn_number, '') ilike $${values.length}
+        or coalesce(ra.po_number, s.po_number, rnh.po_number, '') ilike $${values.length}
+        or coalesce(rni.item_code, ra.item_code, '') ilike $${values.length}
+        or coalesce(rnh.supplier, mv.name, '') ilike $${values.length}
+      )`);
+      unallocatedFilters.push(`(
+        coalesce(rnh.do_number, dn.dn_number, '') ilike $${values.length}
+        or coalesce(s.po_number, rnh.po_number, '') ilike $${values.length}
+        or coalesce(rni.item_code, '') ilike $${values.length}
+        or coalesce(rnh.supplier, mv.name, '') ilike $${values.length}
+      )`);
+    }
+    const allocatedWhereSql = allocatedFilters.length ? `and ${allocatedFilters.join(" and ")}` : "";
+    const unallocatedWhereSql = unallocatedFilters.length ? `and ${unallocatedFilters.join(" and ")}` : "";
+
+    const result = await pool.query(
+      `
+      with allocated_rows as (
+        select
+          rni.id as rn_item_id,
+          coalesce(nullif(trim(rnh.do_number), ''), nullif(trim(ra.do_number), ''), nullif(trim(dn.dn_number), ''), '-') as surat_jalan,
+          coalesce(dn.planned_date, s.request_date, matched_schedule.request_date) as date_dn,
+          ${incomingDateExpr} as date_in,
+          coalesce(nullif(trim(ra.po_number), ''), nullif(trim(s.po_number), ''), nullif(trim(rnh.po_number), ''), '-') as po_number,
+          coalesce(nullif(trim(mv.id), ''), nullif(trim(rnh.supplier), ''), '-') as supplier,
+          coalesce(nullif(trim(rni.item_code), ''), nullif(trim(ra.item_code), ''), '-') as uniq,
+          greatest(coalesce(ra.allocated_qty, 0), 0)::numeric as incoming_qty
+        from receive_note_headers rnh
+        join receive_note_items rni on rni.rn_id = rnh.id
+        join receipt_allocations ra on ra.rn_item_id = rni.id
+        left join schedules s on s.id = coalesce(ra.schedule_id, rni.schedule_id)
+        left join delivery_notes dn on dn.id = rni.origin_dn_id
+        left join master_vendors mv on mv.id = rnh.supplier
+        left join lateral (
+          select sx.request_date
+          from schedules sx
+          where s.id is null
+            and lower(trim(sx.po_number)) = lower(trim(coalesce(ra.po_number, rnh.po_number, '')))
+            and lower(trim(coalesce(sx.item_code, sx.item))) = lower(trim(coalesce(rni.item_code, ra.item_code, '')))
+          order by
+            case when lower(trim(coalesce(sx.do_number, ''))) = lower(trim(coalesce(rnh.do_number, ra.do_number, ''))) then 0 else 1 end,
+            abs(coalesce(rni.arrival_date, rnh.document_date, rnh.created_at::date) - sx.request_date),
+            sx.id desc
+          limit 1
+        ) matched_schedule on true
+        where rnh.status = 'posted'
+          and rnh.reversal_of is null
+          and rni.line_status = 'posted'
+          and coalesce(ra.allocated_qty, 0) > 0
+          ${allocatedWhereSql}
+      ),
+      unallocated_rows as (
+        select
+          rni.id as rn_item_id,
+          coalesce(nullif(trim(rnh.do_number), ''), nullif(trim(dn.dn_number), ''), '-') as surat_jalan,
+          coalesce(dn.planned_date, s.request_date, matched_schedule.request_date) as date_dn,
+          ${incomingDateExpr} as date_in,
+          coalesce(nullif(trim(s.po_number), ''), nullif(trim(rnh.po_number), ''), '-') as po_number,
+          coalesce(nullif(trim(mv.id), ''), nullif(trim(rnh.supplier), ''), '-') as supplier,
+          coalesce(nullif(trim(rni.item_code), ''), '-') as uniq,
+          greatest(coalesce(rni.posted_qty, rni.received_qty, 0), 0)::numeric as incoming_qty
+        from receive_note_headers rnh
+        join receive_note_items rni on rni.rn_id = rnh.id
+        left join schedules s on s.id = rni.schedule_id
+        left join delivery_notes dn on dn.id = rni.origin_dn_id
+        left join master_vendors mv on mv.id = rnh.supplier
+        left join lateral (
+          select sx.request_date
+          from schedules sx
+          where s.id is null
+            and lower(trim(sx.po_number)) = lower(trim(coalesce(rnh.po_number, '')))
+            and lower(trim(coalesce(sx.item_code, sx.item))) = lower(trim(coalesce(rni.item_code, '')))
+          order by
+            case when lower(trim(coalesce(sx.do_number, ''))) = lower(trim(coalesce(rnh.do_number, ''))) then 0 else 1 end,
+            abs(coalesce(rni.arrival_date, rnh.document_date, rnh.created_at::date) - sx.request_date),
+            sx.id desc
+          limit 1
+        ) matched_schedule on true
+        where rnh.status = 'posted'
+          and rnh.reversal_of is null
+          and rni.line_status = 'posted'
+          and greatest(coalesce(rni.posted_qty, rni.received_qty, 0), 0) > 0
+          and not exists (select 1 from receipt_allocations ra0 where ra0.rn_item_id = rni.id)
+          ${unallocatedWhereSql}
+      ),
+      combined as (
+        select * from allocated_rows
+        union all
+        select * from unallocated_rows
+      )
+      select
+        surat_jalan,
+        min(date_dn) as date_dn,
+        date_in,
+        po_number,
+        supplier,
+        uniq,
+        sum(incoming_qty)::numeric as incoming_qty
+      from combined
+      group by surat_jalan, date_in, po_number, supplier, uniq
+      order by date_in desc, surat_jalan, po_number, uniq
+      limit 10000
+      `,
+      values,
+    );
+
+    const rows = result.rows.map((row, index) => ({
+      no: index + 1,
+      suratJalan: row.surat_jalan,
+      dateDn: row.date_dn,
+      dateIn: row.date_in,
+      poNumber: row.po_number,
+      supplier: row.supplier,
+      uniq: row.uniq,
+      incomingQty: Number(row.incoming_qty || 0),
+    }));
+    res.json({
+      rows,
+      summary: {
+        rowCount: rows.length,
+        suratJalanCount: new Set(rows.map((row) => row.suratJalan).filter((value) => value && value !== "-")).size,
+        poCount: new Set(rows.map((row) => row.poNumber).filter((value) => value && value !== "-")).size,
+        totalIncomingQty: rows.reduce((sum, row) => sum + Number(row.incomingQty || 0), 0),
+      },
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message || "Gagal memuat laporan incoming." });
   }
 });
 
@@ -42463,95 +44328,73 @@ app.get("/api/reports/quality-objectives", authenticate, requirePermission("view
       };
     });
 
-    const annualStartDate = formatDateOnly(new Date(yearNum, 0, 1));
-    const annualEndDate = formatDateOnly(new Date(yearNum + 1, 0, 1));
-    const spsParams = [annualStartDate, annualEndDate];
-    let spsSupplierFilter = "";
-    if (selectedSupplier) {
-      spsParams.push(selectedSupplier);
-      spsSupplierFilter = `
-        and (
-          lower(trim(coalesce(dn.supplier, rnh.supplier, s.supplier, '-'))) = lower(trim($${spsParams.length}))
-          or exists (
-            select 1
-            from master_vendors mv
-            where lower(trim(mv.id)) = lower(trim($${spsParams.length}))
-              and lower(trim(coalesce(dn.supplier, rnh.supplier, s.supplier, '-'))) in (lower(trim(mv.id)), lower(trim(mv.name)))
-          )
-        )
-      `;
-    }
+    const poPeriodStart = formatDateOnly(new Date(yearNum, periodStartMonth - 1, 1));
+    const poPeriodEnd = formatDateOnly(new Date(yearNum, periodEndMonth, 1));
     const spsResult = await pool.query(
       `
-      with rn_union as (
-        select
-          rn.dn_id,
-          rn.schedule_id,
-          null::int as rn_header_id,
-          rn.item_code,
-          rn.received_qty,
-          rn.doc_qty,
-          rn.received_at
-        from receive_notes rn
-        where rn.item_code is null or rn.item_code not ilike 'TEST-%'
-        union all
-        select
-          rni.origin_dn_id as dn_id,
-          rni.schedule_id,
-          rni.rn_id as rn_header_id,
-          rni.item_code,
-          rni.received_qty,
-          rni.doc_qty,
-          coalesce(rnh.posted_at, rnh.document_date::timestamptz, rnh.created_at) as received_at
-        from receive_note_items rni
-        join receive_note_headers rnh on rnh.id = rni.rn_id
-        where rni.item_code not ilike 'TEST-%'
-      )
+      with ${masterPoReceiptsCtes}
       select
-        extract(month from rn_union.received_at)::int as month_num,
-        coalesce(sum(rn_union.received_qty), 0)::numeric as incoming_qty,
-        coalesce(sum(coalesce(rn_union.doc_qty, s.request_qty, rn_union.received_qty)), 0)::numeric as dn_order_qty
-      from rn_union
-      left join delivery_notes dn on dn.id = rn_union.dn_id
-      left join receive_note_headers rnh on rnh.id = rn_union.rn_header_id
-      left join schedules s on s.id = rn_union.schedule_id
-      where rn_union.received_at >= $1 and rn_union.received_at < $2
-        and extract(month from rn_union.received_at)::int between ${periodStartMonth} and ${periodEndMonth}
-        and (coalesce(s.item_code, s.item, rn_union.item_code) is null or coalesce(s.item_code, s.item, rn_union.item_code) not ilike 'TEST-%')
-        ${spsSupplierFilter}
-      group by extract(month from rn_union.received_at)::int
-      order by month_num asc
+        extract(month from ph.po_date)::int as month_num,
+        nullif(upper(trim(i.unit)), '') as unit,
+        sum(coalesce(plr.received_qty, pl.qty_received, 0))::numeric as incoming_qty,
+        sum(pl.qty_order)::numeric as po_order_qty
+      from po_headers ph
+      join po_lines pl on pl.po_number = ph.po_number
+      left join items i on i.code = pl.item_code
+      left join master_vendors mv on mv.id = ph.supplier_id
+      left join po_line_receipts plr on plr.po_line_id = pl.id
+      where ph.po_date >= $1::date and ph.po_date < $2::date
+        and coalesce(pl.item_code, '') not ilike 'TEST-%'
+        and (
+          $3 = ''
+          or lower(trim(ph.supplier_id)) = lower(trim($3))
+          or lower(trim(coalesce(mv.name, ''))) = lower(trim($3))
+        )
+      group by nullif(upper(trim(i.unit)), ''), month_num
+      order by unit nulls last, month_num
       `,
-      spsParams,
+      [poPeriodStart, poPeriodEnd, selectedSupplier],
     );
-    const spsByMonth = new Map(spsResult.rows.map((row) => [Number(row.month_num), row]));
-    const spsMonths = monthKeyByIndex.map((monthKey, index) => {
-      const monthIndex = index + 1;
-      const row = spsByMonth.get(monthIndex);
-      const incomingQty = Number(row?.incoming_qty || 0);
-      const dnOrderQty = Number(row?.dn_order_qty || 0);
-      const percent = dnOrderQty > 0 ? (incomingQty / dnOrderQty) * 100 : 0;
-      const percentRounded = Math.round(percent * 100) / 100;
-      const isInPeriod = monthIndex >= periodStartMonth && monthIndex <= periodEndMonth;
-      const hasData = isInPeriod && (incomingQty > 0 || dnOrderQty > 0);
+    const poMonthsByUnit = new Map();
+    for (const row of spsResult.rows) {
+      if (!poMonthsByUnit.has(row.unit)) poMonthsByUnit.set(row.unit, new Map());
+      poMonthsByUnit.get(row.unit).set(Number(row.month_num), row);
+    }
+    const getTargetStatus = (percent) => percent >= 80 && percent <= 120 ? "Tercapai" : "Tidak Tercapai";
+    const roundQty = (value) => Math.round(value * 1000) / 1000;
+    const unitReports = Array.from(poMonthsByUnit, ([unit, monthlyRows]) => {
+      const months = monthKeyByIndex.map((monthKey, index) => {
+        const monthIndex = index + 1;
+        const row = monthlyRows.get(monthIndex);
+        const incomingQty = Number(row?.incoming_qty || 0);
+        const poOrderQty = Number(row?.po_order_qty || 0);
+        const percent = poOrderQty > 0 ? (incomingQty / poOrderQty) * 100 : 0;
+        const hasData = incomingQty > 0 || poOrderQty > 0;
+        return {
+          month: monthIndex,
+          key: monthKey,
+          label: `${monthKey.charAt(0).toUpperCase()}${monthKey.slice(1)}-${String(yearNum).slice(-2)}`,
+          incomingQty,
+          poOrderQty,
+          percent: Math.round(percent * 100) / 100,
+          status: hasData ? getTargetStatus(percent) : "",
+          hasData,
+          inPeriod: monthIndex >= periodStartMonth && monthIndex <= periodEndMonth,
+        };
+      });
+      const dataMonths = months.filter((month) => month.hasData);
+      const totalIncoming = dataMonths.reduce((sum, month) => sum + month.incomingQty, 0);
+      const totalPoOrder = dataMonths.reduce((sum, month) => sum + month.poOrderQty, 0);
+      const avgPercent = totalPoOrder > 0 ? (totalIncoming / totalPoOrder) * 100 : 0;
       return {
-        month: monthIndex,
-        key: monthKey,
-        label: `${monthKey.charAt(0).toUpperCase()}${monthKey.slice(1)}-${String(yearNum).slice(-2)}`,
-        incomingQty,
-        dnOrderQty,
-        percent: percentRounded,
-        status: hasData ? (percentRounded >= 80 && percentRounded <= 120 ? "Tercapai" : "Tidak Tercapai") : "",
-        hasData,
-        inPeriod: isInPeriod,
+        unit,
+        months,
+        avgIncoming: dataMonths.length ? roundQty(totalIncoming / dataMonths.length) : 0,
+        avgPoOrder: dataMonths.length ? roundQty(totalPoOrder / dataMonths.length) : 0,
+        avgPercent: Math.round(avgPercent * 100) / 100,
+        avgStatus: dataMonths.length ? getTargetStatus(avgPercent) : "",
       };
     });
-    const spsDataMonths = spsMonths.filter((row) => row.hasData);
-    const totalIncoming = spsDataMonths.reduce((sum, row) => sum + Number(row.incomingQty || 0), 0);
-    const totalDnOrder = spsDataMonths.reduce((sum, row) => sum + Number(row.dnOrderQty || 0), 0);
-    const avgIncoming = spsDataMonths.length ? totalIncoming / spsDataMonths.length : 0;
-    const avgDnOrder = spsDataMonths.length ? totalDnOrder / spsDataMonths.length : 0;
-    const avgPercent = avgDnOrder > 0 ? (avgIncoming / avgDnOrder) * 100 : 0;
 
     const dnResult = await pool.query(
       `
@@ -42563,6 +44406,7 @@ app.get("/api/reports/quality-objectives", authenticate, requirePermission("view
           rn.received_qty,
           rn.doc_qty,
           rn.is_loose,
+          null::int as package_count,
           rn.received_at
         from receive_notes rn
         where rn.item_code is null or rn.item_code not ilike 'TEST-%'
@@ -42574,6 +44418,7 @@ app.get("/api/reports/quality-objectives", authenticate, requirePermission("view
           rni.received_qty,
           rni.doc_qty,
           false as is_loose,
+          rni.package_count,
           rnh.created_at as received_at
         from receive_note_items rni
         join receive_note_headers rnh on rnh.id = rni.rn_id
@@ -42583,10 +44428,23 @@ app.get("/api/reports/quality-objectives", authenticate, requirePermission("view
         coalesce(dn.supplier, s.supplier, '-') as supplier,
         coalesce(sum(coalesce(rn_union.doc_qty, s.request_qty, rn_union.received_qty)), 0)::numeric as doc_qty,
         coalesce(sum(rn_union.received_qty), 0)::numeric as received_qty,
-        coalesce(sum(case when rn_union.is_loose then 1 else 0 end), 0)::int as loose_count
+        coalesce(sum(
+          case
+            when coalesce(i.pack_qty, 0) <= 0 then 0
+            when lower(trim(coalesce(i.unit, ''))) in ('kg', 'kgs', 'kilogram', 'kilograms', 'berat')
+              then case
+                when (rn_union.received_qty / greatest(coalesce(rn_union.package_count, 1), 1)) < (i.pack_qty * 0.85)
+                  or (rn_union.received_qty / greatest(coalesce(rn_union.package_count, 1), 1)) > (i.pack_qty * 1.15)
+                then 1 else 0
+              end
+            when rn_union.is_loose or mod(rn_union.received_qty, i.pack_qty) <> 0 then 1
+            else 0
+          end
+        ), 0)::int as loose_count
       from rn_union
       left join delivery_notes dn on dn.id = rn_union.dn_id
       left join schedules s on s.id = rn_union.schedule_id
+      left join items i on i.code = rn_union.item_code
       where rn_union.received_at >= $1 and rn_union.received_at < $2
         and (coalesce(s.item_code, s.item) is null or coalesce(s.item_code, s.item) not ilike 'TEST-%')
       group by coalesce(dn.supplier, s.supplier, '-')
@@ -42708,11 +44566,7 @@ app.get("/api/reports/quality-objectives", authenticate, requirePermission("view
         monthEnd: periodEndMonth,
         targetMin: 80,
         targetMax: 120,
-        months: spsMonths,
-        avgIncoming: Math.round(avgIncoming * 100) / 100,
-        avgDnOrder: Math.round(avgDnOrder * 100) / 100,
-        avgPercent: Math.round(avgPercent * 100) / 100,
-        avgStatus: spsDataMonths.length > 0 ? (avgPercent >= 80 && avgPercent <= 120 ? "Tercapai" : "Tidak Tercapai") : "",
+        units: unitReports,
       },
       inboundSchedule: inboundRows,
       dnVsRn: dnRows,
@@ -43730,25 +45584,41 @@ const registerFrontendStatic = () => {
 };
 
 const startServer = async () => {
-  try {
-    await ensureSchema();
-    await ensureUploadDirs();
-    if (String(process.env.RUN_MIGRATIONS_ONLY || "").trim() === "1") {
-      console.log("Database migration completed.");
-      await pool.end();
-      return;
+  app.listen(port, "0.0.0.0", () => {
+    console.log(`API listening on http://0.0.0.0:${port}`);
+  });
+
+  void (async () => {
+    try {
+      await ensureSchema();
+      await pool.query(`alter table if exists logistics_config
+        add column if not exists vehicle_rules jsonb not null default '{}'::jsonb,
+        add column if not exists dock_maintenance jsonb not null default '[]'::jsonb`);
+      await ensureUploadDirs();
+      if (String(process.env.RUN_MIGRATIONS_ONLY || "").trim() === "1") {
+        console.log("Database migration completed.");
+        await pool.end();
+        return;
+      }
+      void reconcileKanbanShortagePrlDrafts(pool).catch((error) => {
+        console.error("Kanban PRL shortage reconcile failed:", error);
+      });
+      scheduleMovingStatusJob(pool);
+      scheduleAnalyticsJobs(pool);
+    } catch (error) {
+      console.error("Database initialization failed; API remains available for retries:", error);
     }
-    await reconcileKanbanShortagePrlDrafts(pool);
-    scheduleMovingStatusJob(pool);
-    scheduleAnalyticsJobs(pool);
-    app.listen(port, "0.0.0.0", () => {
-      console.log(`API listening on http://0.0.0.0:${port}`);
-    });
-  } catch (error) {
-    console.error("Failed to start server:", error);
-    process.exit(1);
-  }
+  })();
 };
+
+registerLogisticsRoutes(app, {
+  pool,
+  authenticate,
+  sendHtmlEmail,
+  parseEmailRecipients,
+  isValidEmailRecipient,
+  getPublicAppUrl,
+});
 
 app.use((req, res, next) => {
   if (!String(req.path || "").startsWith("/api/")) {

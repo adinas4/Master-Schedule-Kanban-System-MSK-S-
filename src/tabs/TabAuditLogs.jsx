@@ -1,4 +1,4 @@
-﻿import React, { useEffect, useMemo, useState } from 'react';
+﻿import React, { useEffect, useState } from 'react';
 import { Search, Filter, User as UserIcon, Calendar, Eye, X } from 'lucide-react';
 
 const PER_PAGE_OPTIONS = [25, 50, 100, 200];
@@ -22,6 +22,9 @@ const prettyJson = (value) => {
 const normalizeErrorMessage = (message) => {
   const text = String(message || '').trim();
   if (!text) return 'Gagal memuat audit logs.';
+  if (/timeout|timed out|waktu habis/i.test(text)) {
+    return 'Audit Trail belum selesai dimuat sebelum batas waktu. Coba lagi atau persempit rentang tanggal.';
+  }
   if (text.includes('Cannot GET') || /<!doctype html>/i.test(text) || /<html/i.test(text)) {
     return 'Endpoint audit logs belum tersedia. Pastikan backend sudah restart.';
   }
@@ -35,13 +38,14 @@ const TabAuditLogs = ({ apiFetch, user, showToastMessage }) => {
   const [filters, setFilters] = useState({ q: '', start: '', end: '', userId: '' });
   const [applied, setApplied] = useState({ q: '', start: '', end: '', userId: '' });
   const [logs, setLogs] = useState([]);
-  const [total, setTotal] = useState(0);
+  const [hasNext, setHasNext] = useState(false);
   const [page, setPage] = useState(1);
   const [perPage, setPerPage] = useState(50);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-  const [detailOpen, setDetailOpen] = useState(false);
   const [detailRow, setDetailRow] = useState(null);
+  const [detail, setDetail] = useState(null);
+  const [detailError, setDetailError] = useState('');
 
   useEffect(() => {
     if (!isAdmin) return undefined;
@@ -71,11 +75,9 @@ const TabAuditLogs = ({ apiFetch, user, showToastMessage }) => {
     return () => { active = false; };
   }, [apiFetch, isAdmin, showToastMessage]);
 
-  const totalPages = useMemo(() => Math.max(1, Math.ceil((total || 0) / perPage)), [total, perPage]);
-
   useEffect(() => {
     if (!isAdmin) return undefined;
-    let active = true;
+    const controller = new AbortController();
     const loadLogs = async () => {
       setLoading(true);
       setError('');
@@ -84,27 +86,48 @@ const TabAuditLogs = ({ apiFetch, user, showToastMessage }) => {
       if (applied.start) params.set('start', applied.start);
       if (applied.end) params.set('end', applied.end);
       if (applied.userId) params.set('userId', applied.userId);
-      params.set('includeTotal', '1');
+      params.set('summary', '1');
       params.set('limit', String(perPage));
       params.set('offset', String((page - 1) * perPage));
       try {
-        const data = await apiFetch(`/api/audit-logs?${params.toString()}`);
-        if (!active) return;
+        const data = await apiFetch(`/api/audit-logs?${params.toString()}`, {
+          signal: controller.signal,
+          suppressErrorToast: true,
+        });
+        if (controller.signal.aborted) return;
         const rows = Array.isArray(data) ? data : (data?.rows || []);
         setLogs(rows);
-        setTotal(Number(data?.total ?? rows.length ?? 0));
+        setHasNext(data?.hasNext ?? (rows.length === perPage));
       } catch (err) {
-        if (!active) return;
+        if (controller.signal.aborted) return;
         setLogs([]);
-        setTotal(0);
+        setHasNext(false);
         setError(normalizeErrorMessage(err?.message));
       } finally {
-        if (active) setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       }
     };
     loadLogs();
-    return () => { active = false; };
+    return () => controller.abort();
   }, [apiFetch, isAdmin, applied, page, perPage]);
+
+  useEffect(() => {
+    if (!isAdmin || !detailRow || 'old_data' in detailRow) return undefined;
+    const controller = new AbortController();
+    apiFetch(`/api/audit-logs/${encodeURIComponent(detailRow.id)}`, {
+      signal: controller.signal,
+      suppressErrorToast: true,
+    }).then((data) => {
+      if (!controller.signal.aborted) setDetail(data);
+    }).catch((err) => {
+      if (!controller.signal.aborted) {
+        setDetailError(/timeout|timed out|waktu habis/i.test(err?.message || '')
+          ? 'Waktu memuat detail audit habis. Coba lagi.'
+          : normalizeErrorMessage(err?.message));
+      }
+    });
+    return () => controller.abort();
+  }, [apiFetch, isAdmin, detailRow]);
 
   const handleApply = () => {
     setPage(1);
@@ -123,12 +146,12 @@ const TabAuditLogs = ({ apiFetch, user, showToastMessage }) => {
   };
 
   const openDetail = (row) => {
-    setDetailRow(row);
-    setDetailOpen(true);
+    setDetail('old_data' in row ? row : null);
+    setDetailError('');
+    setDetailRow({ ...row });
   };
 
   const closeDetail = () => {
-    setDetailOpen(false);
     setDetailRow(null);
   };
 
@@ -148,7 +171,6 @@ const TabAuditLogs = ({ apiFetch, user, showToastMessage }) => {
             <div className="text-lg font-semibold text-slate-900">Audit Trail</div>
             <div className="text-xs text-slate-500">Riwayat perubahan data dari semua modul.</div>
           </div>
-          <div className="text-xs text-slate-500">Total: {total}</div>
         </div>
         <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-[1.5fr_1fr_1fr_1fr_auto]">
           <div className="relative">
@@ -214,7 +236,7 @@ const TabAuditLogs = ({ apiFetch, user, showToastMessage }) => {
       <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
         <div className="flex items-center justify-between gap-3">
           <div className="text-xs text-slate-500">
-            Menampilkan {logs.length} dari {total} data
+            {loading ? 'Memuat riwayat…' : error ? 'Riwayat belum dimuat' : `${logs.length} data pada halaman ini`}
           </div>
           <div className="flex items-center gap-2 text-xs text-slate-500">
             <span>Per halaman</span>
@@ -252,7 +274,10 @@ const TabAuditLogs = ({ apiFetch, user, showToastMessage }) => {
               )}
               {!loading && error && (
                 <tr>
-                  <td colSpan={6} className="p-4 text-center text-rose-600">{error}</td>
+                  <td colSpan={6} className="p-4 text-center text-rose-600">
+                    <p role="alert">{error}</p>
+                    <button type="button" onClick={() => setApplied((prev) => ({ ...prev }))} className="mt-2 rounded border border-rose-200 px-3 py-1">Coba lagi</button>
+                  </td>
                 </tr>
               )}
               {!loading && !error && logs.length === 0 && (
@@ -282,7 +307,7 @@ const TabAuditLogs = ({ apiFetch, user, showToastMessage }) => {
           </table>
         </div>
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
-          <div>Halaman {page} dari {totalPages}</div>
+          <div>Halaman {page}</div>
           <div className="flex items-center gap-2">
             <button
               type="button"
@@ -294,8 +319,8 @@ const TabAuditLogs = ({ apiFetch, user, showToastMessage }) => {
             </button>
             <button
               type="button"
-              onClick={() => setPage((prev) => Math.min(totalPages, prev + 1))}
-              disabled={page >= totalPages || loading}
+              onClick={() => setPage((prev) => prev + 1)}
+              disabled={!hasNext || loading}
               className="rounded border border-slate-200 bg-white px-3 py-1 disabled:opacity-50"
             >
               Next
@@ -304,7 +329,7 @@ const TabAuditLogs = ({ apiFetch, user, showToastMessage }) => {
         </div>
       </div>
 
-      {detailOpen && detailRow && (
+      {detailRow && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4" onClick={closeDetail}>
           <div className="w-full max-w-4xl rounded-2xl border border-slate-200 bg-white p-5 shadow-xl" onClick={(e) => e.stopPropagation()}>
             <div className="flex items-start justify-between gap-4">
@@ -318,20 +343,29 @@ const TabAuditLogs = ({ apiFetch, user, showToastMessage }) => {
                 <X size={18} />
               </button>
             </div>
-            <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2">
-              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
-                <div className="text-xs font-semibold text-slate-600">Data Sebelum</div>
-                <pre className="mt-2 max-h-[360px] overflow-auto text-[11px] text-slate-700">
-                  {prettyJson(detailRow.old_data) || '-'}
-                </pre>
+            {detailError && (
+              <div role="alert" className="mt-4 text-sm text-rose-600">
+                <p>{detailError}</p>
+                <button type="button" onClick={() => openDetail(detailRow)} className="mt-2 rounded border border-rose-200 px-3 py-1">Coba lagi</button>
               </div>
-              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
-                <div className="text-xs font-semibold text-slate-600">Data Sesudah</div>
-                <pre className="mt-2 max-h-[360px] overflow-auto text-[11px] text-slate-700">
-                  {prettyJson(detailRow.new_data) || '-'}
-                </pre>
+            )}
+            {!detail && !detailError && <p role="status" className="mt-4 text-sm text-slate-500">Memuat detail audit…</p>}
+            {detail && (
+              <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2">
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                  <div className="text-xs font-semibold text-slate-600">Data Sebelum</div>
+                  <pre className="mt-2 max-h-[360px] overflow-auto text-[11px] text-slate-700">
+                    {prettyJson(detail.old_data) || '-'}
+                  </pre>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                  <div className="text-xs font-semibold text-slate-600">Data Sesudah</div>
+                  <pre className="mt-2 max-h-[360px] overflow-auto text-[11px] text-slate-700">
+                    {prettyJson(detail.new_data) || '-'}
+                  </pre>
+                </div>
               </div>
-            </div>
+            )}
             <div className="mt-4 flex justify-end">
               <button onClick={closeDetail} className="rounded border border-slate-200 px-4 py-2 text-sm">Tutup</button>
             </div>

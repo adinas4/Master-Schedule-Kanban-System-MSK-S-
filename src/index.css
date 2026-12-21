@@ -4,6 +4,17 @@
 @tailwind components;
 @tailwind utilities;
 
+@keyframes andon-slide-down {
+  from { transform: translateY(-100%); opacity: 0.25; }
+  to { transform: translateY(0); opacity: 1; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .andon-slide-down {
+    animation: andon-slide-down 280ms ease-out both;
+  }
+}
+
 html,
 body,
 #root {
@@ -1244,6 +1255,10 @@ body {
   box-shadow: 0 16px 35px -30px rgba(15, 23, 42, 0.45);
 }
 
+.quality-sps-sheet + .quality-sps-sheet {
+  margin-top: 18px;
+}
+
 .quality-sps-header {
   display: grid;
   grid-template-columns: 220px 1fr 220px;
@@ -1807,6 +1822,15 @@ body {
     box-shadow: none !important;
   }
 
+  body.stockopname-print-active:has(.stockopname-tag-print-scope) #root {
+    display: none;
+  }
+
+  body.stockopname-print-active .stockopname-tag-print-scope {
+    position: static;
+    display: block;
+  }
+
   body.stockopname-print-active .stockopname-print-sheet {
     padding: 0 !important;
     padding-bottom: 42mm !important;
@@ -2113,16 +2137,37 @@ body {
     border-radius: 0 !important;
     box-shadow: none !important;
     overflow: visible !important;
+    break-inside: auto;
+    page-break-inside: auto;
+  }
+
+  html.report-print-landscape-root:has(.quality-sps-report),
+  body.report-print-active.report-print-landscape:has(.quality-sps-report),
+  body.report-print-active.report-print-landscape:has(.quality-sps-report) :is(#root, .content-wrapper, .report-print-host),
+  body.report-print-active.report-print-landscape .quality-sps-report {
+    width: 100% !important;
+    min-width: 0 !important;
+    max-width: 100% !important;
   }
 
   body.report-print-active .quality-sps-sheet {
-    width: 275mm !important;
-    min-width: 275mm !important;
+    box-sizing: border-box;
+    width: 100% !important;
+    min-width: 0 !important;
     margin: 0 auto !important;
     padding: 6mm 7mm 5mm !important;
     border: 1px solid #94a3b8 !important;
     border-radius: 0 !important;
     box-shadow: none !important;
+    break-inside: avoid;
+  }
+
+  body.report-print-active .quality-sps-sheet + .quality-sps-sheet {
+    break-before: page;
+  }
+
+  body.report-print-active .quality-sps-basis {
+    font-size: 8pt !important;
   }
 
   body.report-print-active .quality-sps-header {
@@ -2176,16 +2221,56 @@ body {
     line-height: 1.1 !important;
   }
 
+  body.report-print-active .quality-sps-table .quality-sps-status {
+    font-size: 6.5pt;
+    white-space: normal;
+  }
+
   body.report-print-active .quality-sps-table th:first-child,
   body.report-print-active .quality-sps-table td:first-child {
     width: 34mm !important;
   }
 
-  body.report-print-active .quality-sps-chart {
-    height: 82mm !important;
+  body.report-print-active .quality-sps-print-chart {
+    height: auto !important;
     margin-top: 4mm !important;
-    padding: 2mm 2.5mm 0 !important;
+    padding: 2mm 2.5mm 4mm !important;
     border-radius: 0 !important;
+  }
+
+  body.report-print-active .quality-sps-print-chart .recharts-wrapper {
+    width: 100% !important;
+    height: auto !important;
+  }
+
+  body.report-print-active .quality-sps-print-chart .recharts-wrapper > svg.recharts-surface {
+    display: block;
+    width: 100% !important;
+    height: auto !important;
+  }
+
+  body.report-print-active .quality-sps-print-legend {
+    display: flex;
+    justify-content: center;
+    gap: 5mm;
+    font-size: 7pt;
+  }
+
+  body.report-print-active .quality-sps-print-legend span::before {
+    display: inline-block;
+    width: 3mm;
+    height: 1.5mm;
+    margin-right: 1mm;
+    background: #2563eb;
+    content: "";
+  }
+
+  body.report-print-active .quality-sps-print-legend span:nth-child(2)::before {
+    background: #f97316;
+  }
+
+  body.report-print-active .quality-sps-print-legend span:nth-child(3)::before {
+    background: #475569;
   }
 
   body.report-print-active .quality-sps-signatures {

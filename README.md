@@ -33,7 +33,10 @@ Server (`server/.env`):
 ```
 DATABASE_URL=postgres://USER:PASSWORD@HOST:5432/monitoring_supplier
 JWT_SECRET=change_this_secret
+PUBLIC_APP_URL=https://app.example.com
 ```
+
+Email dokumen supplier menyertakan tautan PDF yang berlaku 90 hari. `PUBLIC_APP_URL` harus berupa alamat HTTPS yang bisa dibuka supplier dan meneruskan `/api/public/supplier-document` ke backend. Jika API publik berada di domain lain, atur `PUBLIC_SUPPLIER_DOCUMENT_URL` ke alamat HTTPS API tersebut.
 
 Frontend (`.env` di root):
 
@@ -69,20 +72,21 @@ Use the supplied `start-monitoring-supplier.bat` to enter the project folder and
 
 ### 5) Background / Auto start (PM2)
 
-PM2 keeps the frontend alive even after reboots:
+Build the frontend once, then let PM2 serve the production build and proxy API/uploads to the backend:
 
 ```bash
 npm install -g pm2 pm2-windows-startup
 cd c:\Users\matra\monitoring-supplier
-pm2 delete monitoring-supplier       # cleanup previous run
-pm2 start npm.cmd --name monitoring-supplier --interpreter cmd -- run host
+npm run build
+pm2 start pm2-runner.js --name monitoring-supplier
 pm2-startup install                 # register PM2 as a Windows startup task
 pm2 save                            # persist the process list
 ```
 
 - `pm2 status` shows the process health; check `monitoring-supplier` stays in the `online` state and that the CPU / memory columns look reasonable (`README.md:76`).  
 - Use `pm2 logs monitoring-supplier --lines 50` to trace recent startup messages and confirm there are no `SyntaxError` entries in the error log.
-- Ports and host addressing mirror the `npm run host` behavior (LAN accessible on port 3000).
+- `scripts/local-dev.ps1 -Action restart-frontend` rebuilds the frontend before restarting PM2.
+- The production preview is LAN accessible on port 3000 and forwards `/api` and `/uploads` to the backend on port 4000.
 
 ### 4) Production Build (Frontend)
 
@@ -147,14 +151,15 @@ Isi variable berikut di Railway application service:
 NODE_ENV=production
 PORT=<disediakan Railway, boleh tidak diisi manual>
 DATABASE_URL=<otomatis dari Railway PostgreSQL>
-JWT_SECRET=<isi secret panjang dan acak>
+JWT_SECRET=<secret acak minimal 32 byte>
 FRONTEND_URL=https://<domain-app-railway-anda>
 VITE_API_BASE=
 SESSION_INACTIVITY_TIMEOUT_MINUTES=15
-DEFAULT_RESET_PASSWORD=<password reset default internal>
 SERVE_FRONTEND=true
 UPLOAD_DIR=/data/uploads
 ```
+
+Reset password membuat password sementara acak dan unik untuk setiap reset. Bagikan hanya melalui kanal aman dan minta pengguna segera menggantinya. Backend produksi menolak `JWT_SECRET` yang tidak diisi, masih menggunakan nilai development, atau kurang dari 32 byte.
 
 Optional jika memakai email:
 

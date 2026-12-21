@@ -30,8 +30,11 @@ import {
 } from 'lucide-react';
 import { QRCodeCanvas, QRCodeSVG } from 'qrcode.react';
 import logoPrl from '../assets/kop-mrp.png';
+import { formatMasterLocationLabel, getStandardLocationType, isLegacyLocation } from '../utils/masterLocation';
+import PackingAssetScan from './PackingAssetScan';
 import logoMatra from '../assets/logo-matra.png';
 import SearchableSelectDropdown from '../components/SearchableSelectDropdown';
+import PackingLoadFields from '../components/PackingLoadFields';
 
 const SHOW_LEGACY_SCAN_HISTORY = false;
 
@@ -80,6 +83,10 @@ const normalizeKanbanIdDisplay = (value) => {
   return trimmed;
 };
 
+const receiptLabelClass = 'mb-1.5 block text-sm font-medium text-slate-700';
+const receiptInputClass = 'h-11 w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-100 read-only:bg-slate-50';
+const receiptSelectClass = 'h-11 !rounded-lg !border-slate-300 !py-0 !shadow-none';
+
 const TabKanban = (props) => {
   const {
     apiFetch,
@@ -90,6 +97,7 @@ const TabKanban = (props) => {
     canEditSchedules,
     canDeleteRecords,
     canProduction,
+    masterPackings = [],
     closeDnDetailModal,
     closeDnPrintModal,
     consumeQty,
@@ -445,6 +453,7 @@ const TabKanban = (props) => {
     };
   };
   const [schedulePoRows, setSchedulePoRows] = useState([]);
+  const [scanArea, setScanArea] = useState('kanban');
   const [schedulePoLoading, setSchedulePoLoading] = useState(false);
   const [schedulePoError, setSchedulePoError] = useState('');
   const scheduleRequestSupplier = getRequestSupplierMeta(selectedKanban || {});
@@ -634,6 +643,8 @@ const TabKanban = (props) => {
   const [customerShipmentScanValue, setCustomerShipmentScanValue] = useState('');
   const [customerShipmentScanLoading, setCustomerShipmentScanLoading] = useState(false);
   const [customerShipmentConfirmingId, setCustomerShipmentConfirmingId] = useState(null);
+  const [customerPackingDrafts, setCustomerPackingDrafts] = useState({});
+  const [packingCheckShipmentId, setPackingCheckShipmentId] = useState(null);
   const [dnActionMenuOpen, setDnActionMenuOpen] = useState(null);
   const kanbanActiveStatusMeta = useMemo(() => ([
     {
@@ -1172,6 +1183,7 @@ const TabKanban = (props) => {
     }
     setScanMode('manual');
     setScanInput(kanbanId);
+    setScanArea('kanban');
     setKanbanSubTab('scan');
     setScanError('');
   };
@@ -2683,12 +2695,16 @@ const TabKanban = (props) => {
   const [customerMaterialSaving, setCustomerMaterialSaving] = useState(false);
   const [customerMaterialError, setCustomerMaterialError] = useState('');
   const [customerMaterialSuccess, setCustomerMaterialSuccess] = useState('');
+  const [customerMaterialSources, setCustomerMaterialSources] = useState([]);
+  const [customerMaterialSourcesLoading, setCustomerMaterialSourcesLoading] = useState(false);
+  const [customerMaterialSourcesError, setCustomerMaterialSourcesError] = useState('');
   const [customerMaterialForm, setCustomerMaterialForm] = useState(() => ({
     receivedDate: getTodayDnDateInput(),
     itemCode: '',
     qty: '',
+    packageCount: '',
     deliveryNoteNo: '',
-    batchNo: '',
+    sourceSupplierId: '',
     notes: '',
   }));
   const [productionOrderPage, setProductionOrderPage] = useState(1);
@@ -2989,46 +3005,56 @@ const TabKanban = (props) => {
   const selectedCustomerMaterialItem = useMemo(() => (
     customerMaterialItemOptions.find((item) => item.code === customerMaterialForm.itemCode) || null
   ), [customerMaterialForm.itemCode, customerMaterialItemOptions]);
+  useEffect(() => {
+    if (!showCustomerMaterialForm || !apiFetch) return;
+    let active = true;
+    setCustomerMaterialSourcesLoading(true);
+    setCustomerMaterialSourcesError('');
+    apiFetch('/api/customer-material/sources', { suppressErrorToast: true })
+      .then((rows) => {
+        if (!active) return;
+        const sources = Array.isArray(rows) ? rows : [];
+        setCustomerMaterialSources(sources);
+        setCustomerMaterialForm((prev) => sources.some((vendor) => vendor.id === prev.sourceSupplierId)
+          ? prev
+          : { ...prev, sourceSupplierId: '' });
+      })
+      .catch(() => {
+        if (active) setCustomerMaterialSourcesError('Daftar supplier SSP gagal dimuat. Tutup dan buka kembali form untuk mencoba lagi.');
+      })
+      .finally(() => {
+        if (active) setCustomerMaterialSourcesLoading(false);
+      });
+    return () => { active = false; };
+  }, [apiFetch, showCustomerMaterialForm]);
+  const selectedCustomerMaterialSource = customerMaterialSources.find((vendor) => vendor.id === customerMaterialForm.sourceSupplierId);
   const selectedCustomerMaterialRelation = useMemo(() => {
     const relations = itemCustomerMap?.get?.(customerMaterialForm.itemCode) || [];
     return [...relations].sort((left, right) => Number(right?.sharePercent || 0) - Number(left?.sharePercent || 0))[0] || null;
   }, [customerMaterialForm.itemCode, itemCustomerMap]);
   const selectedCustomerMaterialCustomer = useMemo(() => {
-    const customerId = String(selectedCustomerMaterialRelation?.customerId || '').trim();
+    const customerId = String(selectedCustomerMaterialSource?.ssp_customer_id || selectedCustomerMaterialRelation?.customerId || '').trim();
     if (!customerId) return null;
     return (masterCustomers || []).find((customer) => String(customer?.id || '').trim() === customerId)
-      || { id: customerId, name: selectedCustomerMaterialRelation?.customerName || customerId };
-  }, [masterCustomers, selectedCustomerMaterialRelation]);
+      || { id: customerId, name: selectedCustomerMaterialSource?.customer_name || selectedCustomerMaterialRelation?.customerName || customerId };
+  }, [masterCustomers, selectedCustomerMaterialRelation, selectedCustomerMaterialSource]);
 
   const productionLineOptions = useMemo(() => {
-    const normalizeLocationType = (value) => {
-      const raw = String(value || '').trim();
-      if (/production\s*line/i.test(raw)) return 'Production Line';
-      if (/work\s*center/i.test(raw)) return 'Work Center';
-      return '';
-    };
     const sourceRows = Array.isArray(masterLocations) ? masterLocations : Array.from(masterLocationsById?.values?.() || []);
-    const rows = sourceRows.filter((location) => location?.id);
-    const processRows = rows.filter((location) => normalizeLocationType(location.line_description || location.lineDescription) || normalizeLocationType(location.category));
+    const rows = sourceRows.filter((location) => location?.id && !isLegacyLocation(location));
+    const processRows = rows.filter((location) => ['Production Line', 'Work Center'].includes(
+      getStandardLocationType(location.line_description || location.lineDescription || location.category),
+    ));
     const list = processRows.length > 0 ? processRows : rows;
     return list
       .map((location) => {
         const id = String(location.id || '').trim();
-        const type = normalizeLocationType(location.line_description || location.lineDescription) || normalizeLocationType(location.category);
         const processName = String(location.fifo_lane || location.fifoLane || '').trim();
-        const machineNote = String(location.machine_note || location.machineNote || '').trim();
-        const primaryLabel = processName || machineNote || id;
-        const detail = [
-          id !== primaryLabel ? id : '',
-          type,
-          location.category && location.category !== type ? location.category : '',
-          machineNote && machineNote !== primaryLabel ? machineNote : '',
-        ].filter(Boolean).join(' | ');
         return {
           ...location,
           value: id,
           processName,
-          label: detail ? `${primaryLabel} | ${detail}` : primaryLabel,
+          label: formatMasterLocationLabel(location),
         };
       })
       .sort((left, right) => String(left.label || '').localeCompare(String(right.label || '')));
@@ -3038,7 +3064,7 @@ const TabKanban = (props) => {
     const raw = String(value || '').trim();
     if (!raw) return '-';
     const option = productionLineOptions.find((row) => String(row.value || '').trim() === raw);
-    return option?.processName || option?.fifo_lane || option?.fifoLane || raw;
+    return option?.label || formatMasterLocationLabel(masterLocationsById?.get(raw)) || raw;
   };
 
   const productionReportRows = useMemo(() => {
@@ -3600,6 +3626,10 @@ const TabKanban = (props) => {
         <td class="center">${escapePrintText(item.uom || 'PC')}</td>
       </tr>
     `).join('');
+    const packingRows = (shipment.packing ?? []).map((row) => `<tr>
+      <td>${escapePrintText(row.packing_code)}</td><td>${escapePrintText(row.packing_name)}</td>
+      <td>${row.owner === 'mrp' ? 'MRP' : 'Customer'}</td><td class="right">${escapePrintText(formatQty(row.quantity))}</td>
+    </tr>`).join('');
     const html = `<!doctype html>
 <html>
 <head>
@@ -3666,6 +3696,10 @@ const TabKanban = (props) => {
       </tbody>
     </table>
     <div class="summary"><div>Total: ${escapePrintText(formatQty(totalQty || 0))}</div></div>
+    ${loaded && packingRows ? `<h2 style="font-size:12px">Rincian Packing</h2><table>
+      <thead><tr><th>Kode</th><th>Tipe packing</th><th>Pemilik</th><th>Jumlah wadah</th></tr></thead>
+      <tbody>${packingRows}</tbody>
+    </table>` : ''}
     <div class="signatures">
       <div class="signature">Prepared<span>Admin Delivery</span></div>
       <div class="signature">${loaded ? 'Security' : 'Warehouse'}<span>&nbsp;</span></div>
@@ -3750,13 +3784,19 @@ const TabKanban = (props) => {
 
   const handleConfirmCustomerShipmentLoaded = async (shipment = selectedCustomerShipment) => {
     const shipmentId = Number(shipment?.id || 0);
-    if (!shipmentId) return;
+    if (!shipmentId || packingCheckShipmentId === shipmentId || customerShipmentConfirmingId) return;
+    const packing = customerPackingDrafts[shipmentId];
     setCustomerShipmentConfirmingId(shipmentId);
     setCustomerShipmentsError('');
     try {
       const data = await apiFetch(`/api/delivery/customer-shipments/${shipmentId}/confirm-loaded`, {
         method: 'POST',
-        body: {},
+        body: { packing: { assetIds: packing?.assets.map((asset) => asset.id) ?? [], partner: packing?.customer ?? [] } },
+      });
+      setCustomerPackingDrafts((current) => {
+        const next = { ...current };
+        delete next[shipmentId];
+        return next;
       });
       await refreshDeliveryWorkflow({ silent: true });
       if (data?.shipment?.id) {
@@ -4016,12 +4056,22 @@ const TabKanban = (props) => {
     }
     const itemCode = String(customerMaterialForm.itemCode || '').trim();
     const qty = Number(customerMaterialForm.qty);
+    const packageCount = Number(customerMaterialForm.packageCount);
+    const deliveryNoteNo = String(customerMaterialForm.deliveryNoteNo || '').trim();
     if (!itemCode) {
       setCustomerMaterialError('Pilih material kategori SSP atau ISSP.');
       return;
     }
     if (!Number.isFinite(qty) || qty <= 0) {
       setCustomerMaterialError('Qty penerimaan wajib lebih dari 0.');
+      return;
+    }
+    if (!Number.isInteger(packageCount) || packageCount < 1 || packageCount > 2147483647) {
+      setCustomerMaterialError('Jumlah packing wajib berupa bilangan bulat lebih dari 0.');
+      return;
+    }
+    if (!deliveryNoteNo) {
+      setCustomerMaterialError('NO S.J / DO/ DN wajib diisi.');
       return;
     }
     setCustomerMaterialSaving(true);
@@ -4034,6 +4084,8 @@ const TabKanban = (props) => {
           ...customerMaterialForm,
           itemCode,
           qty,
+          packageCount,
+          deliveryNoteNo,
           customerId: selectedCustomerMaterialCustomer?.id || null,
           autoReconcile: true,
         }),
@@ -4047,8 +4099,8 @@ const TabKanban = (props) => {
       setCustomerMaterialForm((prev) => ({
         ...prev,
         qty: '',
+        packageCount: '',
         deliveryNoteNo: '',
-        batchNo: '',
         notes: '',
       }));
       notifyMessage('Material customer diterima tanpa PO.');
@@ -9011,17 +9063,27 @@ ${reasons.join('\n')}`);
                                         >
                                           <QrCode size={13} /> {customerShipmentScanLoading ? 'Scan...' : 'Scan Pick'}
                                         </button>
-                                        <button
-                                          type="button"
-                                          disabled={!fullyPicked || isConfirming}
-                                          onClick={() => handleConfirmCustomerShipmentLoaded(shipment)}
-                                          className="inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50"
-                                        >
-                                          <Truck size={13} /> {isConfirming ? 'Confirm...' : 'Confirm Muat'}
-                                        </button>
                                       </div>
                                     </form>
                                   )}
+
+                                  {!loaded && <div>
+                                    <PackingLoadFields key={shipment.id} apiFetch={apiFetch} packings={masterPackings} flow="customer"
+                                      partner={shipment.customerName || shipment.customer_name || ''}
+                                      items={(shipment.items ?? []).map((item) => ({
+                                        code: item.itemCode || item.item_code, quantity: item.qtyShip ?? item.qty_ship,
+                                      }))}
+                                      value={customerPackingDrafts[shipment.id] ?? { assets: [], customer: [] }} disabled={isConfirming}
+                                      onChange={(update) => setCustomerPackingDrafts((current) => ({
+                                        ...current, [shipment.id]: update(current[shipment.id] ?? { assets: [], customer: [] }),
+                                      }))}
+                                      onChecking={(busy) => setPackingCheckShipmentId((current) => busy ? shipment.id : current === shipment.id ? null : current)} />
+                                    <button type="button" disabled={!fullyPicked || isConfirming || packingCheckShipmentId === shipment.id}
+                                      onClick={() => handleConfirmCustomerShipmentLoaded(shipment)}
+                                      className="inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50">
+                                      <Truck size={13} /> {isConfirming ? 'Confirm...' : 'Confirm Muat'}
+                                    </button>
+                                  </div>}
 
                                   <div className="overflow-x-auto rounded-xl border">
                                     <table className="min-w-[940px] w-full text-xs">
@@ -10714,7 +10776,7 @@ ${reasons.join('\n')}`);
                       </div>
                       {showProductionManualForm && (
                       <div
-                        className="fixed inset-0 z-[300] flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm"
+                        className="fixed inset-0 z-[300] flex items-center justify-center bg-slate-950/60 p-2 backdrop-blur-sm sm:p-4"
                         role="dialog"
                         aria-modal="true"
                         aria-labelledby="production-manual-input-title"
@@ -10724,10 +10786,10 @@ ${reasons.join('\n')}`);
                       >
                       <div
                         id="production-manual-input"
-                        className="max-h-[92vh] w-full max-w-6xl overflow-y-auto rounded-2xl border bg-white shadow-2xl"
+                        className="flex max-h-[94dvh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border bg-white shadow-2xl"
                         onClick={(event) => event.stopPropagation()}
                       >
-                        <div className="sticky top-0 z-20 flex flex-wrap items-start justify-between gap-3 border-b bg-white px-5 py-4">
+                        <div className="flex shrink-0 flex-wrap items-start justify-between gap-3 border-b bg-white px-4 py-4 sm:px-6">
                           <div>
                             <div id="production-manual-input-title" className="text-base font-semibold text-slate-900">
                               {editingProductionDraftId ? 'Edit Draft Produksi' : 'Input Produksi'}
@@ -10756,20 +10818,24 @@ ${reasons.join('\n')}`);
                             </button>
                           </div>
                         </div>
-                      <form onSubmit={handleSubmitManualProductionReport} className="grid grid-cols-1 gap-3 p-5 text-xs lg:grid-cols-12">
-                        <div className="lg:col-span-2">
+                      <form id="production-manual-form" onSubmit={handleSubmitManualProductionReport} className="min-h-0 overflow-y-auto overscroll-contain">
+                      <div className="grid min-h-[min(26rem,60dvh)] content-start grid-cols-2 gap-x-3 gap-y-4 p-4 text-sm sm:grid-cols-12 sm:gap-x-4 sm:px-6">
+                        <div className="col-span-2 sm:col-span-3">
                           <label className="block text-[10px] uppercase text-slate-400 mb-1">Tanggal Produksi</label>
                           <input
                             type="date"
-                            className="border p-2 rounded w-full text-xs"
+                            aria-label="Tanggal Produksi"
+                            className="min-h-10 w-full rounded-md border border-slate-200 px-3 text-sm"
                             value={productionManualForm.productionDate}
                             onChange={(e) => setProductionManualForm((prev) => ({ ...prev, productionDate: e.target.value }))}
                           />
                         </div>
-                        <div className="lg:col-span-2">
+                        <div className="col-span-2 min-w-0 sm:col-span-9">
                           <label className="block text-[10px] uppercase text-slate-400 mb-1">Item Produksi</label>
                           <SearchableSelectDropdown
                             autoFocus={!editingProductionDraftId}
+                            ariaLabel="Item Produksi"
+                            wrapOptionLabels
                             value={productionManualForm.productCode}
                             options={productionOutputItemOptions}
                             placeholder="Ketik kode / part no / nama"
@@ -10778,7 +10844,7 @@ ${reasons.join('\n')}`);
                             disabled={Boolean(editingProductionDraftId)}
                             getOptionValue={(item) => item.code}
                             getOptionLabel={(item) => item.label || item.code}
-                            controlClassName="rounded border-slate-200 px-2 py-1.5 text-xs shadow-none"
+                            controlClassName="min-h-10 rounded-md border-slate-200 shadow-none"
                             onChange={(value, option) => setProductionManualForm((prev) => ({
                               ...prev,
                               productCode: value,
@@ -10786,43 +10852,48 @@ ${reasons.join('\n')}`);
                             }))}
                           />
                         </div>
-                        <div className="lg:col-span-1">
+                        <div className="sm:col-span-2">
                           <label className="block text-[10px] uppercase text-slate-400 mb-1">Kategori</label>
                           <input
                             type="text"
-                            className="border bg-slate-50 p-2 rounded w-full text-xs font-semibold text-center text-slate-700"
+                            aria-label="Kategori"
+                            className="min-h-10 w-full rounded-md border border-slate-200 bg-slate-50 px-3 text-sm font-semibold text-slate-700"
                             value={selectedProductionManualCategory}
                             placeholder="Auto"
                             readOnly
                             title="Kategori otomatis dari Master Item"
                           />
                         </div>
-                        <div className="lg:col-span-1">
+                        <div className="sm:col-span-2">
                           <label className="block text-[10px] uppercase text-slate-400 mb-1">SNP</label>
                           <input
                             type="text"
-                            className="border bg-slate-50 p-2 rounded w-full text-xs font-semibold text-right text-slate-700"
+                            aria-label="SNP"
+                            className="min-h-10 w-full rounded-md border border-slate-200 bg-slate-50 px-3 text-right text-sm font-semibold text-slate-700"
                             value={selectedProductionManualSnp}
                             placeholder="-"
                             readOnly
                             title="SNP hanya ditampilkan dari Master Item / Kanban dan tidak mengubah qty produksi"
                           />
                         </div>
-                        <div className="lg:col-span-1">
+                        <div className="sm:col-span-2">
                           <label className="block text-[10px] uppercase text-slate-400 mb-1">Qty Produksi</label>
                           <input
                             type="number"
                             min="0"
                             step="any"
-                            className="border p-2 rounded w-full text-xs text-right"
+                            aria-label="Qty Produksi"
+                            className="min-h-10 w-full rounded-md border border-slate-200 px-3 text-right text-sm"
                             placeholder="0"
                             value={productionManualForm.qty}
                             onChange={(e) => setProductionManualForm((prev) => ({ ...prev, qty: e.target.value }))}
                           />
                         </div>
-                        <div className="lg:col-span-3">
+                        <div className="col-span-2 min-w-0 sm:col-span-4">
                           <label className="block text-[10px] uppercase text-slate-400 mb-1">Line</label>
                           <SearchableSelectDropdown
+                            ariaLabel="Line"
+                            wrapOptionLabels
                             value={productionManualForm.lineCode}
                             options={productionLineOptions}
                             placeholder="Pilih line produksi"
@@ -10830,14 +10901,15 @@ ${reasons.join('\n')}`);
                             emptyText="Line produksi tidak ditemukan di Master Ref."
                             getOptionValue={(item) => item.value || item.id}
                             getOptionLabel={(item) => item.label || item.id}
-                            controlClassName="rounded border-slate-200 px-2 py-1.5 text-xs shadow-none"
+                            controlClassName="min-h-10 rounded-md border-slate-200 shadow-none"
                             onChange={(value) => setProductionManualForm((prev) => ({ ...prev, lineCode: value }))}
                           />
                         </div>
-                        <div className="lg:col-span-2">
+                        <div className="sm:col-span-2">
                           <label className="block text-[10px] uppercase text-slate-400 mb-1">Shift</label>
                           <select
-                            className="border p-2 rounded w-full text-xs bg-white"
+                            aria-label="Shift"
+                            className="min-h-10 w-full rounded-md border border-slate-200 bg-white px-3 text-sm"
                             value={productionManualForm.shiftLabel}
                             onChange={(e) => setProductionManualForm((prev) => ({ ...prev, shiftLabel: e.target.value }))}
                           >
@@ -10846,27 +10918,37 @@ ${reasons.join('\n')}`);
                             ))}
                           </select>
                         </div>
-                        <div className="lg:col-span-3">
+                        <div className="col-span-2 sm:col-span-4">
                           <label className="block text-[10px] uppercase text-slate-400 mb-1">No WO / Dokumen</label>
                           <input
                             type="text"
-                            className="border p-2 rounded w-full text-xs"
+                            aria-label="No WO / Dokumen"
+                            className="min-h-10 w-full rounded-md border border-slate-200 px-3 text-sm"
                             placeholder="WO / dokumen produksi"
                             value={productionManualForm.documentNo}
                             onChange={(e) => setProductionManualForm((prev) => ({ ...prev, documentNo: e.target.value }))}
                           />
                         </div>
-                        <div className="lg:col-span-6">
+                        <div className="col-span-2 sm:col-span-8">
                           <label className="block text-[10px] uppercase text-slate-400 mb-1">Catatan</label>
                           <input
                             type="text"
-                            className="border p-2 rounded w-full text-xs"
+                            aria-label="Catatan"
+                            className="min-h-10 w-full rounded-md border border-slate-200 px-3 text-sm"
                             placeholder="Opsional"
                             value={productionManualForm.notes}
                             onChange={(e) => setProductionManualForm((prev) => ({ ...prev, notes: e.target.value }))}
                           />
                         </div>
-                        <div className="lg:col-span-3 flex items-end gap-2">
+                        {productionManualError && (
+                          <div role="alert" className="col-span-full rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-700">{productionManualError}</div>
+                        )}
+                        {productionManualSuccess && (
+                          <div role="status" className="col-span-full rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-700">{productionManualSuccess}</div>
+                        )}
+                      </div>
+                      </form>
+                        <div className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-slate-200 bg-slate-50 px-4 py-3 sm:px-6">
                           {editingProductionDraftId && (
                             <button
                               type="button"
@@ -10890,7 +10972,7 @@ ${reasons.join('\n')}`);
                           <button
                             type="button"
                             onClick={handleSaveProductionDraft}
-                            className="flex-1 rounded border border-amber-500 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-700 disabled:opacity-60"
+                            className="rounded-md border border-amber-500 bg-amber-50 px-4 py-2 text-sm font-semibold text-amber-800 disabled:opacity-60"
                             disabled={productionDraftSaving || productionManualSaving}
                           >
                             {productionDraftSaving
@@ -10901,19 +10983,13 @@ ${reasons.join('\n')}`);
                           </button>
                           <button
                             type="submit"
-                            className="flex-1 rounded bg-emerald-600 px-3 py-2 text-xs font-semibold text-white disabled:opacity-60"
+                            form="production-manual-form"
+                            className="rounded-md bg-emerald-700 px-4 py-2 text-sm font-semibold text-white disabled:opacity-60"
                             disabled={productionManualSaving || productionDraftSaving || Boolean(editingProductionDraftId)}
                           >
                             {productionManualSaving ? 'Memposting...' : 'Posting Produksi'}
                           </button>
                         </div>
-                      </form>
-                        {productionManualError && (
-                          <div className="mx-5 mb-5 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">{productionManualError}</div>
-                        )}
-                        {productionManualSuccess && (
-                          <div className="mx-5 mb-5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-700">{productionManualSuccess}</div>
-                        )}
                       </div>
                       </div>
                       )}
@@ -10921,7 +10997,7 @@ ${reasons.join('\n')}`);
                     )}
                     {productionTab === 'fg' && showCustomerMaterialForm && (
                     <div
-                      className="fixed inset-0 z-[300] flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm"
+                      className="fixed inset-0 z-[300] flex items-center justify-center bg-slate-950/60 p-2 backdrop-blur-sm sm:p-5"
                       role="dialog"
                       aria-modal="true"
                       aria-labelledby="customer-material-receipt-title"
@@ -10931,13 +11007,13 @@ ${reasons.join('\n')}`);
                     >
                     <div
                       id="customer-material-receipt"
-                      className="max-h-[90vh] w-full max-w-5xl overflow-y-auto rounded-2xl border bg-white p-5 shadow-2xl"
+                      className="max-h-[calc(100dvh-1rem)] w-full max-w-4xl overflow-y-auto overscroll-contain rounded-2xl border border-slate-200 bg-white shadow-2xl sm:max-h-[calc(100dvh-2.5rem)]"
                       onClick={(event) => event.stopPropagation()}
                     >
-                      <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-4 py-4 sm:px-6">
                         <div>
-                          <div id="customer-material-receipt-title" className="text-base font-semibold">Penerimaan Material Customer SSP/ISSP</div>
-                          <div className="text-xs text-slate-500">Khusus SSP/ISSP, masuk stok titipan tanpa PO dan otomatis merekonsiliasi kekurangan produksi terdahulu.</div>
+                          <h2 id="customer-material-receipt-title" className="text-lg font-semibold text-slate-900">Penerimaan Material Customer SSP/ISSP</h2>
+                          <p className="mt-1 text-sm text-slate-600">Catat penerimaan stok titipan tanpa PO. Sistem otomatis merekonsiliasi kekurangan produksi sebelumnya.</p>
                         </div>
                         <button
                           type="button"
@@ -10947,25 +11023,19 @@ ${reasons.join('\n')}`);
                             setCustomerMaterialSuccess('');
                           }}
                           disabled={customerMaterialSaving}
-                          className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+                          aria-label="Tutup form penerimaan material"
+                          className="shrink-0 rounded-lg p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-600 disabled:opacity-60"
                         >
-                          <X size={14} /> Tutup
+                          <X size={18} aria-hidden="true" />
                         </button>
                       </div>
                       {showCustomerMaterialForm && (
-                        <form onSubmit={handleSubmitCustomerMaterialReceipt} className="mt-3 grid grid-cols-1 gap-3 text-xs lg:grid-cols-12">
-                          <div className="lg:col-span-2">
-                            <label className="mb-1 block text-[10px] uppercase text-slate-400">Tanggal Terima</label>
-                            <input
-                              type="date"
-                              className="w-full rounded border p-2 text-xs"
-                              value={customerMaterialForm.receivedDate}
-                              onChange={(e) => setCustomerMaterialForm((prev) => ({ ...prev, receivedDate: e.target.value }))}
-                            />
-                          </div>
-                          <div className="lg:col-span-4">
-                            <label className="mb-1 block text-[10px] uppercase text-slate-400">Material Customer</label>
+                        <form onSubmit={handleSubmitCustomerMaterialReceipt} aria-busy={customerMaterialSaving}>
+                          <div className="grid grid-cols-2 gap-x-3 gap-y-4 px-4 py-5 sm:gap-x-4 sm:px-6 md:grid-cols-12">
+                          <div className="col-span-full min-w-0" title={selectedCustomerMaterialItem?.label}>
+                            <div className={receiptLabelClass}>Material Customer <span aria-hidden="true" className="text-red-600">*</span></div>
                             <SearchableSelectDropdown
+                              ariaLabel="Material Customer"
                               value={customerMaterialForm.itemCode}
                               options={customerMaterialItemOptions}
                               placeholder="Pilih material SSP / ISSP"
@@ -10973,52 +11043,105 @@ ${reasons.join('\n')}`);
                               emptyText="Belum ada item berkategori SSP/ISSP di Master Item."
                               getOptionValue={(item) => item.code}
                               getOptionLabel={(item) => item.label || item.code}
-                              controlClassName="rounded border-slate-200 px-2 py-1.5 text-xs shadow-none"
-                              onChange={(value) => setCustomerMaterialForm((prev) => ({ ...prev, itemCode: value }))}
+                              controlClassName={receiptSelectClass}
+                              onChange={(value) => setCustomerMaterialForm((prev) => ({ ...prev, itemCode: value, packageCount: '', sourceSupplierId: '' }))}
                             />
                           </div>
-                          <div className="lg:col-span-1">
-                            <label className="mb-1 block text-[10px] uppercase text-slate-400">Kategori</label>
+                          <div className="col-span-2 min-w-0 sm:col-span-1 md:col-span-3">
+                            <label htmlFor="receipt-date" className={receiptLabelClass}>Tanggal Terima</label>
                             <input
-                              className="w-full rounded border bg-slate-50 p-2 text-center text-xs font-semibold"
-                              value={selectedCustomerMaterialItem?.type || ''}
-                              placeholder="Auto"
-                              readOnly
+                              id="receipt-date"
+                              type="date"
+                              className={receiptInputClass}
+                              value={customerMaterialForm.receivedDate}
+                              onChange={(e) => setCustomerMaterialForm((prev) => ({ ...prev, receivedDate: e.target.value }))}
                             />
                           </div>
-                          <div className="lg:col-span-1">
-                            <label className="mb-1 block text-[10px] uppercase text-slate-400">Qty</label>
+                          <div className="col-span-2 min-w-0 sm:col-span-1 md:col-span-4">
+                            <label htmlFor="receipt-delivery-note" className={receiptLabelClass}>
+                              NO S.J / DO/ DN <span aria-hidden="true" className="text-red-600">*</span>
+                            </label>
                             <input
-                              type="number"
-                              min="0"
-                              step="any"
-                              className="w-full rounded border p-2 text-right text-xs"
-                              value={customerMaterialForm.qty}
-                              onChange={(e) => setCustomerMaterialForm((prev) => ({ ...prev, qty: e.target.value }))}
-                            />
-                          </div>
-                          <div className="lg:col-span-2">
-                            <label className="mb-1 block text-[10px] uppercase text-slate-400">No SJ Customer</label>
-                            <input
-                              className="w-full rounded border p-2 text-xs"
-                              placeholder="Opsional"
+                              id="receipt-delivery-note"
+                              className={receiptInputClass}
+                              placeholder="Nomor SJ, DO, atau DN"
+                              required
                               value={customerMaterialForm.deliveryNoteNo}
                               onChange={(e) => setCustomerMaterialForm((prev) => ({ ...prev, deliveryNoteNo: e.target.value }))}
                             />
                           </div>
-                          <div className="lg:col-span-2">
-                            <label className="mb-1 block text-[10px] uppercase text-slate-400">Lot / Batch</label>
+                          <div className="min-w-0 md:col-span-2">
+                            <label htmlFor="receipt-qty" className={receiptLabelClass}>Qty <span aria-hidden="true" className="text-red-600">*</span></label>
                             <input
-                              className="w-full rounded border p-2 text-xs"
-                              placeholder="Auto bila kosong"
-                              value={customerMaterialForm.batchNo}
-                              onChange={(e) => setCustomerMaterialForm((prev) => ({ ...prev, batchNo: e.target.value }))}
+                              id="receipt-qty"
+                              type="number"
+                              min="0"
+                              step="any"
+                              required
+                              className={receiptInputClass}
+                              value={customerMaterialForm.qty}
+                              onChange={(e) => setCustomerMaterialForm((prev) => ({ ...prev, qty: e.target.value }))}
                             />
                           </div>
-                          <div className="lg:col-span-3">
-                            <label className="mb-1 block text-[10px] uppercase text-slate-400">Customer (Master Item)</label>
+                          <div className="min-w-0 md:col-span-3">
+                            <label htmlFor="receipt-package-count" className={receiptLabelClass}>
+                              Jumlah Packing <span aria-hidden="true" className="text-red-600">*</span>
+                            </label>
                             <input
-                              className="w-full rounded border bg-slate-50 p-2 text-xs"
+                              id="receipt-package-count"
+                              type="number"
+                              min="1"
+                              max="2147483647"
+                              step="1"
+                              required
+                              className={receiptInputClass}
+                              value={customerMaterialForm.packageCount}
+                              onChange={(e) => setCustomerMaterialForm((prev) => ({ ...prev, packageCount: e.target.value }))}
+                            />
+                          </div>
+                          <div className="min-w-0 md:col-span-2">
+                            <label htmlFor="receipt-category" className={receiptLabelClass}>Kategori</label>
+                            <input
+                              id="receipt-category"
+                              className={receiptInputClass}
+                              value={selectedCustomerMaterialItem?.type || ''}
+                              placeholder="Otomatis"
+                              readOnly
+                            />
+                          </div>
+                          <div className="min-w-0 md:col-span-2">
+                            <label htmlFor="receipt-uom" className={receiptLabelClass}>Satuan</label>
+                            <input
+                              id="receipt-uom"
+                              className={receiptInputClass}
+                              value={selectedCustomerMaterialItem?.unit || selectedCustomerMaterialItem?.uom || ''}
+                              placeholder="Otomatis"
+                              readOnly
+                            />
+                          </div>
+                          <div className="col-span-2 min-w-0 sm:col-span-1 md:col-span-4">
+                            <div className={receiptLabelClass}>Sumber Supplier</div>
+                            <SearchableSelectDropdown
+                              ariaLabel="Sumber Supplier"
+                              value={customerMaterialForm.sourceSupplierId}
+                              options={customerMaterialSources}
+                              disabled={customerMaterialSourcesLoading || Boolean(customerMaterialSourcesError)}
+                              placeholder={customerMaterialSourcesLoading ? 'Memuat supplier SSP…' : 'Pilih supplier SSP (opsional)'}
+                              emptyText="Belum ada supplier berkategori SSP dengan customer di Master Supplier/Vendor."
+                              getOptionValue={(vendor) => vendor.id}
+                              getOptionLabel={(vendor) => `${vendor.id} - ${vendor.name}`}
+                              controlClassName={receiptSelectClass}
+                              onChange={(value) => setCustomerMaterialForm((prev) => ({ ...prev, sourceSupplierId: value }))}
+                            />
+                            {customerMaterialSourcesError && <p role="alert" className="mt-1 text-xs text-red-700">{customerMaterialSourcesError}</p>}
+                          </div>
+                          <div className="col-span-2 min-w-0 sm:col-span-1 md:col-span-4">
+                            <label htmlFor="receipt-customer" className={receiptLabelClass}>
+                              Customer <span className="text-xs font-normal text-slate-500">({selectedCustomerMaterialSource ? 'Master Supplier' : 'Master Item'})</span>
+                            </label>
+                            <input
+                              id="receipt-customer"
+                              className={receiptInputClass}
                               value={selectedCustomerMaterialCustomer
                                 ? `${selectedCustomerMaterialCustomer.id} - ${selectedCustomerMaterialCustomer.name || selectedCustomerMaterialCustomer.id}`
                                 : ''}
@@ -11026,28 +11149,39 @@ ${reasons.join('\n')}`);
                               readOnly
                             />
                           </div>
-                          <div className="lg:col-span-6">
-                            <label className="mb-1 block text-[10px] uppercase text-slate-400">Catatan</label>
-                            <input
-                              className="w-full rounded border p-2 text-xs"
+                          <div className="col-span-full">
+                            <label htmlFor="receipt-notes" className={receiptLabelClass}>Catatan <span className="text-xs font-normal text-slate-500">(opsional)</span></label>
+                            <textarea
+                              id="receipt-notes"
+                              rows={2}
+                              className="min-h-16 w-full resize-y rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-100"
                               placeholder="Material titipan / referensi customer"
                               value={customerMaterialForm.notes}
                               onChange={(e) => setCustomerMaterialForm((prev) => ({ ...prev, notes: e.target.value }))}
                             />
                           </div>
-                          <div className="flex items-end lg:col-span-3">
+                          {customerMaterialError && <div role="alert" className="col-span-full rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{customerMaterialError}</div>}
+                          {customerMaterialSuccess && <div role="status" className="col-span-full rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-700">{customerMaterialSuccess}</div>}
+                          </div>
+                          <div className="sticky bottom-0 z-10 flex justify-end gap-2 border-t border-slate-200 bg-slate-50 px-4 py-3 sm:px-6">
+                            <button
+                              type="button"
+                              onClick={() => setShowCustomerMaterialForm(false)}
+                              disabled={customerMaterialSaving}
+                              className="rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-700 disabled:opacity-60"
+                            >
+                              Tutup
+                            </button>
                             <button
                               type="submit"
                               disabled={customerMaterialSaving || customerMaterialItemOptions.length === 0}
-                              className="w-full rounded bg-sky-600 px-3 py-2 text-xs font-semibold text-white disabled:opacity-60"
+                              className="min-w-28 rounded-lg bg-sky-700 px-5 py-2.5 text-sm font-semibold text-white hover:bg-sky-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-700 disabled:cursor-not-allowed disabled:opacity-60"
                             >
-                              {customerMaterialSaving ? 'Menyimpan...' : 'Simpan Penerimaan Tanpa PO'}
+                              {customerMaterialSaving ? 'Menyimpan…' : 'Simpan'}
                             </button>
                           </div>
                         </form>
                       )}
-                      {customerMaterialError && <div className="mt-2 text-xs text-red-600">{customerMaterialError}</div>}
-                      {customerMaterialSuccess && <div className="mt-2 text-xs text-emerald-700">{customerMaterialSuccess}</div>}
                     </div>
                     </div>
                     )}
@@ -11559,9 +11693,19 @@ ${reasons.join('\n')}`);
 
                     <div>
                       <div className="text-2xl font-bold text-slate-900">Pemindai QR/Barcode</div>
-                      <div className="text-xs text-slate-500">Pindai kartu kanban untuk operasi material cepat.</div>
+                      <div className="mt-2 inline-flex flex-wrap gap-1 rounded-lg border border-slate-200 bg-white p-1" aria-label="Jenis pemindaian">
+                        {[['kanban', 'Kartu Kanban'], ['packing', 'Aset Packing']].map(([key, label]) => (
+                          <button key={key} type="button" aria-pressed={scanArea === key}
+                            className={`rounded-md px-3 py-2 text-sm font-medium ${scanArea === key ? 'bg-slate-900 text-white' : 'text-slate-700 hover:bg-slate-100'}`}
+                            onClick={() => { setScanArea(key); if (key === 'packing') setScanMode('manual'); }}>
+                            {label}
+                          </button>
+                        ))}
+                      </div>
                     </div>
 
+                    {scanArea === 'packing' ? <PackingAssetScan apiFetch={apiFetch} /> : (
+                    <>
                     <div className={isProductionUser ? 'grid grid-cols-1 gap-4' : 'grid grid-cols-1 lg:grid-cols-2 gap-4'}>
                       <div className="bg-white rounded-xl border p-4">
                         <div className="flex items-center gap-2 text-sm font-semibold mb-1">
@@ -11924,6 +12068,8 @@ ${reasons.join('\n')}`);
                         </div>
                       )}
                       </div>
+                    )}
+                    </>
                     )}
                   </div>
                 )}

@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import ImportHistoryTable from './ImportHistoryTable';
 import ImportSummaryModal from './ImportSummaryModal';
+import { formatMasterLocationLabel, isLegacyLocation } from '../utils/masterLocation';
 
 import {
   parseModelCodes,
@@ -22,24 +23,8 @@ const getLabel = (record) => {
   if (typeof record === 'string') return record;
   return record.name || record.code || record.id || '';
 };
-const getLineOptionLabel = (record) => {
-  if (!record) return '';
-  const code = String(record.code || record.id || '').trim();
-  const lineType = String(record.line_description || record.lineDescription || record.category || '').trim();
-  const processLabel = String(
-    record.process_name
-    || record.processDescription
-    || record.process_description
-    || record.process
-    || record.processCode
-    || record.fifo_lane
-    || record.fifoLane
-    || ''
-  ).trim();
-  const parts = [code, lineType, processLabel].filter(Boolean);
-  return parts.join(' - ');
-};
 const isProductionOrWorkCenter = (record) => {
+  if (isLegacyLocation(record)) return false;
   const raw = String(
     record?.line_description
       || record?.lineDescription
@@ -1087,7 +1072,10 @@ export default function BOMManager({
     () => new Set(activeBomRelations.map((relation) => Number(relation.id || 0)).filter(Boolean)),
     [activeBomRelations],
   );
-  const parentOptionsSingle = useMemo(() => bomPickerOptions.FG, [bomPickerOptions]);
+  const parentOptionsSingle = useMemo(
+    () => [...bomPickerOptions.FG, ...bomPickerOptions.SUB_ASSY, ...bomPickerOptions.CP],
+    [bomPickerOptions],
+  );
   const parentOptionsMulti = useMemo(() => bomPickerOptions.SUB_ASSY, [bomPickerOptions]);
   const childPartOptions = useMemo(() => bomPickerOptions.CP, [bomPickerOptions]);
   const rawMaterialOptions = useMemo(() => bomPickerOptions.RM, [bomPickerOptions]);
@@ -2588,8 +2576,10 @@ export default function BOMManager({
           alert('Parent utama belum terdaftar di master item.');
           return;
         }
-        if (['RM', 'INDIRECT'].includes(getBomItemBucket(parentItem))) {
-          alert('Mode Single-Level hanya boleh dipakai untuk parent kategori assembly (FG/Sub-Assy/Child Part).');
+        const parentBucket = getBomItemBucket(parentItem);
+        if (!['FG', 'SUB_ASSY', 'CP'].includes(parentBucket)) {
+          const parentCategory = getBomDisplayMeta(parentItem).label;
+          alert(`Parent ${parentCode} berkategori ${parentCategory || 'tidak dikenali'}. Mode Single-Level hanya bisa disimpan untuk kategori FG, Sub-Assy, atau Child Part.`);
           return;
         }
         const parentProcessCodes = mapProcessFlowToCodes(bulkParentDetails.processCodes || []);
@@ -5163,7 +5153,7 @@ export default function BOMManager({
                   <div className="flex items-center justify-between mb-3">
                     <div className="text-sm font-semibold text-slate-700">
                     {bulkMode === 'single'
-                      ? 'Input Single-Level (FG -> Raw Material)'
+                      ? 'Input Single-Level (Assembly -> Material)'
                       : 'Input Multi-Level (Sub-Assy -> Child Part -> Raw / Indirect)'}
                     </div>
                     {bulkMode === 'multi' && (
@@ -5180,15 +5170,19 @@ export default function BOMManager({
                 <form onSubmit={handleBulkSave} className="space-y-4">
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                     <div className="md:col-span-2">
-                      <label className="text-[10px] font-bold text-gray-400 uppercase block mb-1">Parent Utama (Level 0)</label>
+                      <label className="text-[10px] font-bold text-gray-400 uppercase block mb-1">
+                        {bulkMode === 'single' ? 'Parent Assembly (FG / Sub-Assy / Child Part)' : 'Parent Utama (Level 0)'}
+                      </label>
                       <SearchableSelectDropdown
                         value={bulkParentCode}
                         options={bulkMode === 'single' ? parentOptionsSingle : parentOptionsMulti}
                         onChange={(value) => handleBulkParentSelectChange(value)}
                         placeholder="-- Pilih Parent --"
-                        searchPlaceholder="Ketik kode parent / nama parent"
+                        searchPlaceholder={bulkMode === 'single'
+                          ? 'Ketik kode / nama FG, Sub-Assy, atau Child Part'
+                          : 'Ketik kode parent / nama parent'}
                         emptyText={bulkMode === 'single'
-                          ? 'Tidak ada FG di Master Ref Item.'
+                          ? 'Tidak ada item kategori FG, Sub-Assy, atau Child Part di Master Ref Item.'
                           : 'Tidak ada Sub-Assy di Master Ref Item.'}
                         getOptionValue={(item) => String(item?.code || '').trim()}
                         getOptionLabel={(item) => getBomOptionLabel(item)}
@@ -5196,7 +5190,7 @@ export default function BOMManager({
                       {!bomLoading && (bulkMode === 'single' ? parentOptionsSingle : parentOptionsMulti).length === 0 && (
                         <div className="mt-1 text-[10px] text-amber-600">
                           {bulkMode === 'single'
-                            ? 'Tidak ada FG di Master Ref Item.'
+                            ? 'Tidak ada item kategori FG, Sub-Assy, atau Child Part di Master Ref Item.'
                             : 'Tidak ada Sub-Assy di Master Ref Item.'}
                         </div>
                       )}
@@ -6033,7 +6027,8 @@ export default function BOMManager({
                 {(masterLocations || []).filter(isProductionOrWorkCenter).map((loc, idx) => (
                   <option
                     key={`line-${loc.id || idx}`}
-                    value={getLineOptionLabel(loc)}
+                    value={loc.id}
+                    label={formatMasterLocationLabel(loc)}
                   />
                 ))}
               </datalist>

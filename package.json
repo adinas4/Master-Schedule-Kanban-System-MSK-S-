@@ -17,7 +17,8 @@
     "create-admin": "npm --prefix server run create-admin",
     "lint": "eslint .",
     "preview": "vite preview",
-    "uat:report-shortage": "node scripts/uat-report-shortage-ui.cjs"
+    "uat:report-shortage": "node scripts/uat-report-shortage-ui.cjs",
+    "uat:logistics": "node scripts/uat-logistics.cjs"
   },
   "dependencies": {
     "firebase": "^12.7.0",

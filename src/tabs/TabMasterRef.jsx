@@ -7,6 +7,7 @@ import {
   Flag,
   FileSpreadsheet,
   FileUp,
+  PackageCheck,
   Plus,
   Route,
   Save,
@@ -14,6 +15,7 @@ import {
   X as XIcon,
 } from 'lucide-react';
 import BomManager from '../components/BomManager';
+import IdentificationLabelModal from '../components/IdentificationLabelModal';
 import SearchableSelectDropdown from '../components/SearchableSelectDropdown';
 import { formatMaterialSpecification, isMaterialSpecificationCategory, normalizeMaterialForm } from '../utils/materialSpecification';
 import { formatMasterLocationLabel, getStandardLocationType, isLegacyLocation, standardLocationTypes } from '../utils/masterLocation';
@@ -208,9 +210,14 @@ const TabMasterRef = (props) => {
   const [orgSubTab, setOrgSubTab] = useState('warehouse');
   const [configSubTab, setConfigSubTab] = useState('format');
   const itemImageInputRef = useRef(null);
+  const itemPackingStandardInputRef = useRef(null);
   const [itemImageUploading, setItemImageUploading] = useState(false);
   const [itemImagePreview, setItemImagePreview] = useState(null);
   const [itemImageError, setItemImageError] = useState('');
+  const [itemPackingStandardUploading, setItemPackingStandardUploading] = useState(false);
+  const [itemPackingStandardError, setItemPackingStandardError] = useState('');
+  const [identificationLabel, setIdentificationLabel] = useState(null);
+  const labelQueryHandledRef = useRef('');
   const closeItemEditor = () => {
     resetMasterForms();
     setMasterFormVisible((prev) => ({ ...prev, item: false }));
@@ -581,6 +588,108 @@ const TabMasterRef = (props) => {
     () => new Map((masterAreas || []).map((area) => [area.id, area])),
     [masterAreas],
   );
+  const getIdentificationLabelType = (value) => {
+    const categoryCode = getItemCategoryCode(value);
+    const matchedCategory = (masterCategories || []).find((category) => (
+      String(category.code || '').trim().toLowerCase() === String(categoryCode || '').trim().toLowerCase()
+      || String(category.name || '').trim().toLowerCase() === String(value || '').trim().toLowerCase()
+    ));
+    const compact = [value, categoryCode, matchedCategory?.name]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '');
+    if (compact === 'rm' || compact.includes('rawmaterial') || compact.includes('bahanbaku')) return 'RAW MATERIAL';
+    if (compact === 'fg' || compact.includes('finishedgood') || compact.includes('finishgood')) return 'FG';
+    if (compact === 'im' || compact.includes('indirect') || compact.includes('consumable')) return 'INDIRECT';
+    return 'CHILDPART';
+  };
+  const buildItemIdentificationLabel = (item) => {
+    const itemCode = String(item.code || '').trim();
+    const locationId = String(item.location_id || item.locationId || '').trim();
+    const location = (masterLocations || []).find((row) => String(row.id || '').trim() === locationId) || null;
+    const locationText = location
+      ? formatMasterLocationLabel(location)
+      : (item.location_name || item.locationName || locationId || '-');
+    const packQty = Number(item.pack_qty ?? item.packQty ?? 0);
+    const customerText = (itemCustomerMap.get(itemCode) || [])
+      .map((row) => String(row.customerId || row.customer_id || row.customerName || '').trim())
+      .filter(Boolean)
+      .join(', ');
+    const webOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+    return {
+      kind: 'item',
+      kindLabel: 'Master Item',
+      code: itemCode,
+      partNo: String(item.part_no || item.partNo || '').trim(),
+      name: String(item.name || '').trim(),
+      location: locationText,
+      customer: customerText || '-',
+      packQty: packQty > 0 ? String(packQty) : '-',
+      model: String(item.model || '').trim() || '-',
+      maxStock: '-',
+      minStock: '-',
+      imageUrl: item.image_url || item.imageUrl || item.image_thumb_url || item.imageThumbUrl || '',
+      category: item.type,
+      labelType: getIdentificationLabelType(item.type),
+      qrValue: webOrigin ? `${webOrigin}/public/identification-label/${encodeURIComponent(itemCode)}` : itemCode,
+    };
+  };
+  const enrichIdentificationLabelKanbanStock = async (entry) => {
+    try {
+      const current = await apiFetch(`/api/public/identification-label/${encodeURIComponent(entry.code)}`);
+      return { ...entry, maxStock: current.maxStock || '-', minStock: current.minStock || '-' };
+    } catch (_error) {
+      return entry;
+    }
+  };
+  const openItemIdentificationLabel = async (item) => {
+    const entry = await enrichIdentificationLabelKanbanStock(buildItemIdentificationLabel(item));
+    setIdentificationLabel({ labels: [entry], repeatSingle: true, title: entry.code });
+  };
+  const openLocationIdentificationLabel = async (location) => {
+    const locationId = String(location?.id || '').trim();
+    if (!locationId) return;
+    const normalizedLocationId = locationId.toLowerCase();
+    const locationItems = (masterItems || []).filter((item) => [
+      item.location_id,
+      item.locationId,
+      item.line_production,
+      item.lineProduction,
+    ].some((value) => String(value || '').trim().toLowerCase() === normalizedLocationId));
+    if (locationItems.length === 0) {
+      showToastMessage(`Belum ada UNIQ pada lokasi ${locationId}.`, '', null, 'warning');
+      return;
+    }
+    const labels = await Promise.all(locationItems.map((item) => enrichIdentificationLabelKanbanStock(buildItemIdentificationLabel(item))));
+    setIdentificationLabel({
+      labels,
+      repeatSingle: false,
+      title: `Lokasi ${locationId}`,
+    });
+  };
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search || '');
+    const itemCode = String(params.get('label') || '').trim();
+    const locationId = String(params.get('location') || '').trim();
+    const queryKey = itemCode ? `item:${itemCode}` : locationId ? `location:${locationId}` : '';
+    if (!queryKey || labelQueryHandledRef.current === queryKey) return;
+    if (itemCode) {
+      const item = (masterItems || []).find((row) => String(row.code || '').trim().toLowerCase() === itemCode.toLowerCase());
+      if (!item) return;
+      labelQueryHandledRef.current = queryKey;
+      openItemIdentificationLabel(item);
+      return;
+    }
+    const location = (masterLocations || []).find((row) => String(row.id || '').trim().toLowerCase() === locationId.toLowerCase())
+      || { id: locationId };
+    const hasItems = (masterItems || []).some((item) => [item.location_id, item.locationId, item.line_production, item.lineProduction]
+      .some((value) => String(value || '').trim().toLowerCase() === locationId.toLowerCase()));
+    if (!hasItems) return;
+    labelQueryHandledRef.current = queryKey;
+    openLocationIdentificationLabel(location);
+  }, [masterItems, masterLocations, itemCustomerMap]);
   const itemProductionSourceMeta = useMemo(() => {
     const warehouseId = String(itemMasterForm?.locationId || '').trim();
     const lineId = String(itemMasterForm?.lineProduction || '').trim();
@@ -695,6 +804,44 @@ const TabMasterRef = (props) => {
     } finally {
       setItemImageUploading(false);
       if (itemImageInputRef.current) itemImageInputRef.current.value = '';
+    }
+  };
+
+  const handleItemPackingStandardUpload = async (event) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    const itemCode = masterEditingItemCode || itemMasterForm?.code;
+    if (!itemCode) {
+      setItemPackingStandardError('Isi kode item terlebih dahulu.');
+      if (itemPackingStandardInputRef.current) itemPackingStandardInputRef.current.value = '';
+      return;
+    }
+    const hasExistingItem = (masterItems || []).some((item) => item.code === itemCode);
+    if (!hasExistingItem && !masterEditingItemCode) {
+      setItemPackingStandardError('Simpan item terlebih dahulu sebelum upload.');
+      if (itemPackingStandardInputRef.current) itemPackingStandardInputRef.current.value = '';
+      return;
+    }
+    setItemPackingStandardUploading(true);
+    setItemPackingStandardError('');
+    try {
+      const payload = new FormData();
+      payload.append('packingStandard', file);
+      const response = await apiFetch(`/api/master/items/${encodeURIComponent(itemCode)}/packing-standard`, {
+        method: 'POST',
+        body: payload,
+      });
+      const packingStandardPdfUrl = response?.packingStandardPdfUrl || response?.packing_standard_pdf_url || '';
+      setItemMasterForm((prev) => ({ ...prev, packingStandardPdfUrl: packingStandardPdfUrl || prev.packingStandardPdfUrl }));
+      if (typeof fetchMasterReferences === 'function') await fetchMasterReferences({ silent: true });
+      if (showToastMessage) showToastMessage('Packing Standard berhasil diunggah.');
+    } catch (error) {
+      const message = error?.message || 'Gagal mengunggah Packing Standard.';
+      setItemPackingStandardError(message);
+      if (showToastMessage) showToastMessage(message, '', null, 'error');
+    } finally {
+      setItemPackingStandardUploading(false);
+      if (itemPackingStandardInputRef.current) itemPackingStandardInputRef.current.value = '';
     }
   };
 
@@ -1498,7 +1645,16 @@ const TabMasterRef = (props) => {
                           || '';
                         return (
                           <tr key={loc.id} className="border-t">
-                            <td className="p-2">{loc.id}</td>
+                            <td className="p-2">
+                              <button
+                                type="button"
+                                onClick={() => openLocationIdentificationLabel(loc)}
+                                className="font-semibold text-indigo-700 underline decoration-dotted underline-offset-2 hover:text-indigo-900"
+                                title={`Buka label lokasi ${loc.id}`}
+                              >
+                                {loc.id}
+                              </button>
+                            </td>
                             <td className="p-2">{getStandardLocationType(loc.line_description || loc.lineDescription) || '-'}</td>
                             <td className="p-2">{getAreaLabel(resolvedAreaId)}</td>
                             <td className="p-2">{getWarehouseLabel(loc.warehouse_id)}</td>
@@ -2418,10 +2574,12 @@ const TabMasterRef = (props) => {
                       title={getMasterActionTitle(allowItemEdit, 'Tambah Baru')}
                       onClick={() => {
                         if (!allowItemEdit) return;
-                        setItemMasterForm({ code: '', name: '', partNo: '', type: 'Raw Material', unit: 'PCS', typePack: '', packQty: '', orderLotSize: '', maxDeliveryPerRit: '', isSeasonal: false, suppliers: [], customers: [], modelCodes: [], weight: '', materialGrade: '', grade: '', materialForm: '', widthMm: '', thicknessMm: '', lengthMm: '', diameterMm: '', locationId: '', locationName: '', lineProduction: '', processRouting: [], itemStatus: 'active', inactiveRemarks: '', leadTimeDays: '', cycleTimeSeconds: '', imageUrl: '', imageThumbUrl: '', shelfLifeDays: '' });
+                        setItemMasterForm({ code: '', name: '', partNo: '', type: 'Raw Material', unit: 'PCS', typePack: '', packQty: '', orderLotSize: '', maxDeliveryPerRit: '', isSeasonal: false, suppliers: [], customers: [], modelCodes: [], weight: '', materialGrade: '', grade: '', materialForm: '', widthMm: '', thicknessMm: '', lengthMm: '', diameterMm: '', locationId: '', locationName: '', lineProduction: '', processRouting: [], itemStatus: 'active', inactiveRemarks: '', leadTimeDays: '', cycleTimeSeconds: '', imageUrl: '', imageThumbUrl: '', packingStandardPdfUrl: '', shelfLifeDays: '' });
                         setItemModelEntry('');
                         setItemImageError('');
                         setItemImageUploading(false);
+                        setItemPackingStandardError('');
+                        setItemPackingStandardUploading(false);
                         setMasterEditingItemCode(null);
                         setMasterFormVisible((prev) => ({ ...prev, item: true }));
                       }}
@@ -2962,47 +3120,73 @@ const TabMasterRef = (props) => {
                           </div>
                         )}
                     </div>
-                    <div className="rounded-lg border border-sky-200 bg-sky-50/30 p-2.5 text-xs">
-                      <div className="flex items-center justify-between">
-                        <div className="font-semibold text-slate-700">Gambar Item</div>
-                        <button
-                          type="button"
-                          onClick={() => itemImageInputRef.current?.click()}
-                          className="px-2 py-1 text-[10px] border rounded inline-flex items-center gap-1 disabled:opacity-60"
-                          disabled={itemImageUploading || !allowItemEdit}
-                        >
-                          {itemImageUploading ? 'Mengunggah...' : 'Upload Gambar'}
-                        </button>
-                      </div>
-                      <div className="mt-2 flex flex-wrap items-center gap-3">
-                        <div className="flex h-14 w-14 items-center justify-center overflow-hidden rounded-lg border bg-slate-50 text-[10px] text-slate-400">
-                          {itemImagePreview ? (
-                            <img
-                              src={itemImagePreview}
-                              alt="Preview Item"
-                              className="h-full w-full object-cover"
-                              loading="lazy"
-                            />
-                          ) : (
-                            <span>Belum ada</span>
-                          )}
+                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                      <div className="rounded-lg border border-sky-200 bg-sky-50/30 p-2.5 text-xs">
+                        <div className="flex items-center justify-between">
+                          <div className="font-semibold text-slate-700">Gambar Item</div>
+                          <button
+                            type="button"
+                            onClick={() => itemImageInputRef.current?.click()}
+                            className="px-2 py-1 text-[10px] border rounded inline-flex items-center gap-1 disabled:opacity-60"
+                            disabled={itemImageUploading || !allowItemEdit}
+                          >
+                            {itemImageUploading ? 'Mengunggah...' : 'Upload Gambar'}
+                          </button>
                         </div>
-                        <div className="text-[10px] text-slate-500">
-                          <div>Auto .webp, original &le; 200KB.</div>
-                          <div>Thumbnail 150x150px &le; 30KB (dipakai di kanban).</div>
-                          {!masterEditingItemCode && !(masterItems || []).some((item) => item.code === itemMasterForm.code) && (
-                            <div className="text-amber-600">Simpan item dulu sebelum upload.</div>
-                          )}
-                          {itemImageError && <div className="text-rose-600">{itemImageError}</div>}
+                        <div className="mt-2 flex flex-wrap items-center gap-3">
+                          <div className="flex h-14 w-14 items-center justify-center overflow-hidden rounded-lg border bg-slate-50 text-[10px] text-slate-400">
+                            {itemImagePreview ? (
+                              <img src={itemImagePreview} alt="Preview Item" className="h-full w-full object-cover" loading="lazy" />
+                            ) : (
+                              <span>Belum ada</span>
+                            )}
+                          </div>
+                          <div className="text-[10px] text-slate-500">
+                            <div>Auto .webp, original &le; 200KB.</div>
+                            <div>Thumbnail 150x150px &le; 30KB (dipakai di kanban).</div>
+                            {!masterEditingItemCode && !(masterItems || []).some((item) => item.code === itemMasterForm.code) && (
+                              <div className="text-amber-600">Simpan item dulu sebelum upload.</div>
+                            )}
+                            {itemImageError && <div className="text-rose-600">{itemImageError}</div>}
+                          </div>
                         </div>
+                        <input ref={itemImageInputRef} type="file" className="hidden" accept="image/*" onChange={handleItemImageUpload} />
                       </div>
-                      <input
-                        ref={itemImageInputRef}
-                        type="file"
-                        className="hidden"
-                        accept="image/*"
-                        onChange={handleItemImageUpload}
-                      />
+
+                      <div className="rounded-lg border border-violet-200 bg-violet-50/30 p-2.5 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="font-semibold text-slate-700">Packing Standard</div>
+                          <button
+                            type="button"
+                            onClick={() => itemPackingStandardInputRef.current?.click()}
+                            className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[10px] disabled:opacity-60"
+                            disabled={itemPackingStandardUploading || !allowItemEdit}
+                          >
+                            <FileUp size={12} />
+                            {itemPackingStandardUploading ? 'Mengunggah...' : 'Upload PDF'}
+                          </button>
+                        </div>
+                        <div className="mt-2 flex min-h-14 items-center gap-3">
+                          <div className={`flex h-14 w-14 items-center justify-center rounded-lg border ${itemMasterForm.packingStandardPdfUrl ? 'border-violet-300 bg-white text-violet-700' : 'bg-slate-50 text-slate-400'}`}>
+                            <PackageCheck size={25} />
+                          </div>
+                          <div className="min-w-0 text-[10px] text-slate-500">
+                            <div>Format PDF, maksimum 15 MB.</div>
+                            {itemMasterForm.packingStandardPdfUrl ? (
+                              <a href={itemMasterForm.packingStandardPdfUrl} target="_blank" rel="noreferrer" className="mt-1 block truncate font-semibold text-violet-700 hover:underline">
+                                Buka Packing Standard
+                              </a>
+                            ) : (
+                              <div className="mt-1">Belum ada dokumen.</div>
+                            )}
+                            {!masterEditingItemCode && !(masterItems || []).some((item) => item.code === itemMasterForm.code) && (
+                              <div className="text-amber-600">Simpan item dulu sebelum upload.</div>
+                            )}
+                            {itemPackingStandardError && <div className="text-rose-600">{itemPackingStandardError}</div>}
+                          </div>
+                        </div>
+                        <input ref={itemPackingStandardInputRef} type="file" className="hidden" accept="application/pdf,.pdf" onChange={handleItemPackingStandardUpload} />
+                      </div>
                     </div>
                     </div>
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs mb-4">
@@ -3393,7 +3577,14 @@ const TabMasterRef = (props) => {
                           </td>
                           <td className="p-2 align-middle whitespace-nowrap">
                             <div className="flex items-center gap-1">
-                              <span>{item.code}</span>
+                              <button
+                                type="button"
+                                onClick={() => openItemIdentificationLabel(item)}
+                                className="font-semibold text-indigo-700 underline decoration-dotted underline-offset-2 hover:text-indigo-900"
+                                title={`Buka label item ${item.code}`}
+                              >
+                                {item.code}
+                              </button>
                               {isCodeDuplicate && (
                                 <Flag size={12} className="text-red-500" title="Duplicate Detected" />
                               )}
@@ -3424,7 +3615,28 @@ const TabMasterRef = (props) => {
                             <span className="block whitespace-normal leading-snug">{formatMaterialSpecification(item, masterCategories) || '-'}</span>
                           </td>
                           <td className="p-2 align-middle whitespace-nowrap">{getItemPackingCode(item.type_pack)}</td>
-                          <td className="p-2 align-middle whitespace-nowrap">{item.location_id || '-'}</td>
+                          <td className="p-2 align-middle whitespace-nowrap">
+                            {item.location_id ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const locationId = String(item.location_id || '').trim();
+                                  const masterLocation = (masterLocations || []).find((row) => String(row.id || '').trim() === locationId);
+                                  const warehouse = (masterWarehouses || []).find((row) => String(row.id || '').trim() === locationId);
+                                  openLocationIdentificationLabel(masterLocation || {
+                                    id: locationId,
+                                    warehouse_id: warehouse?.id || locationId,
+                                    line_description: 'Warehouse',
+                                    category: item.type,
+                                  }, item.type);
+                                }}
+                                className="font-semibold text-sky-700 underline decoration-dotted underline-offset-2 hover:text-sky-900"
+                                title={`Buka label lokasi ${item.location_id}`}
+                              >
+                                {item.location_id}
+                              </button>
+                            ) : '-'}
+                          </td>
                           <td className="p-2 text-right align-middle whitespace-nowrap">{item.pack_qty ?? '-'}</td>
                           <td className="p-2 align-middle">
                             {isProductionOutputItem ? (
@@ -3448,6 +3660,22 @@ const TabMasterRef = (props) => {
                           <td className="p-2 align-middle whitespace-nowrap">
                             {allowItemEdit ? (
                               <div className="flex items-center gap-2">
+                                {item.packing_standard_pdf_url || item.packingStandardPdfUrl ? (
+                                  <a
+                                    href={item.packing_standard_pdf_url || item.packingStandardPdfUrl}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="rounded p-2 text-violet-700 hover:bg-violet-50"
+                                    title="Buka Packing Standard PDF"
+                                    aria-label="Buka Packing Standard PDF"
+                                  >
+                                    <PackageCheck size={15} />
+                                  </a>
+                                ) : (
+                                  <span className="cursor-not-allowed rounded p-2 text-slate-300" title="Packing Standard belum tersedia">
+                                    <PackageCheck size={15} />
+                                  </span>
+                                )}
                                   <button
                                     type="button"
                                     onClick={() => {
@@ -3523,11 +3751,14 @@ const TabMasterRef = (props) => {
                                       cycleTimeSeconds: String(item.cycle_time_seconds ?? ''),
                                       imageUrl: item.image_url || '',
                                       imageThumbUrl: item.image_thumb_url || '',
+                                      packingStandardPdfUrl: item.packing_standard_pdf_url || item.packingStandardPdfUrl || '',
                                       shelfLifeDays: String(item.shelf_life_days ?? (item.shelf_life_months ? Math.round(Number(item.shelf_life_months) * 30) : '')),
                                     });
                                     setItemModelEntry('');
                                     setItemImageError('');
                                     setItemImageUploading(false);
+                                    setItemPackingStandardError('');
+                                    setItemPackingStandardUploading(false);
                                     setMasterEditingItemCode(item.code);
                                     setMasterFormVisible((prev) => ({ ...prev, item: true }));
                                   }}
@@ -4302,6 +4533,10 @@ const TabMasterRef = (props) => {
                 )}
             </div>
             )}
+      <IdentificationLabelModal
+        label={identificationLabel}
+        onClose={() => setIdentificationLabel(null)}
+      />
     </>
   );
 };

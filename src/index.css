@@ -292,6 +292,277 @@ body {
 .andon-stock-value { color: #fbbf24; font-size: 1.15em; font-weight: 900; }
 .andon-shortage-value { color: #f87171; font-size: 1.15em; font-weight: 900; }
 .andon-item-code { display: block; color: #fff; font-size: 1.08em; }
+
+@page {
+  size: A4 portrait;
+  margin: 8mm;
+}
+
+@page identification-label-full {
+  size: A4 landscape;
+  margin: 8mm;
+}
+
+.identification-label-screen-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.identification-label-sheet {
+  --label-accent: #334155;
+  --label-soft: #f1f5f9;
+  display: grid;
+  grid-template-columns: 29% 51% 20%;
+  aspect-ratio: 94 / 55;
+  overflow: hidden;
+  border: 2px solid var(--label-accent);
+  background: #fff;
+  color: #020617;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  break-inside: avoid;
+  page-break-inside: avoid;
+  print-color-adjust: exact;
+  -webkit-print-color-adjust: exact;
+}
+
+.identification-label-category--fg { --label-accent: #1e3a8a; --label-soft: #dbeafe; }
+.identification-label-category--childpart { --label-accent: #166534; --label-soft: #dcfce7; }
+.identification-label-category--raw-material { --label-accent: #92400e; --label-soft: #fef3c7; }
+.identification-label-category--indirect { --label-accent: #5b21b6; --label-soft: #ede9fe; }
+
+.identification-label-column {
+  display: grid;
+  min-width: 0;
+  min-height: 0;
+  border-right: 1px solid #111827;
+}
+
+.identification-label-column:last-child { border-right: 0; }
+.identification-label-column--summary { grid-template-rows: 17% 15% 20% 29% 19%; }
+.identification-label-column--item { grid-template-rows: 15% 17% 68%; }
+.identification-label-column--stock { grid-template-rows: 34% 22% 22% 22%; }
+
+.identification-label-heading {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-bottom: 1px solid #111827;
+  background: var(--label-soft);
+  color: var(--label-accent);
+  font-size: clamp(9px, .88vw, 14px);
+  font-weight: 900;
+  line-height: 1.02;
+  text-align: center;
+}
+
+.identification-label-category-badge {
+  max-width: 92%;
+  margin-top: 3px;
+  padding: 1px 5px;
+  overflow: hidden;
+  border: 1px solid var(--label-accent);
+  border-radius: 999px;
+  background: #fff;
+  font-size: .72em;
+  line-height: 1.1;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.identification-label-field {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+  overflow: hidden;
+  border-bottom: 1px solid #111827;
+  padding: 2px 4px;
+}
+
+.identification-label-field:last-child { border-bottom: 0; }
+.identification-label-field-title {
+  flex: 0 0 auto;
+  color: #475569;
+  font-family: Arial, sans-serif;
+  font-size: clamp(6.5px, .58vw, 9.5px);
+  line-height: 1;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.identification-label-field-value {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  flex: 1 1 auto;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  color: #020617;
+  font-size: clamp(9px, .96vw, 15px);
+  font-weight: 800;
+  line-height: 1.08;
+  text-align: center;
+  vertical-align: middle;
+}
+
+.identification-label-value--small { font-size: clamp(8px, .8vw, 12.5px); }
+.identification-label-value--tiny { font-size: clamp(7px, .68vw, 10.5px); }
+.identification-label-unique .identification-label-field-value { font-size: clamp(13px, 1.3vw, 20px); }
+.identification-label-part-no .identification-label-field-value { justify-content: flex-start; text-align: left; }
+.identification-label-part-name .identification-label-field-value { padding-inline: 2px; }
+
+.identification-label-sketch-content {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  flex: 1 1 auto;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  padding: 3px;
+  text-align: center;
+}
+
+.identification-label-sketch-content img { width: 100%; height: 100%; object-fit: contain; }
+.identification-label-empty-image { color: #94a3b8; font-size: clamp(7px, .68vw, 10.5px); font-weight: 700; }
+.identification-label-qr {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-bottom: 1px solid #111827;
+  padding: 4px;
+  background: #fff;
+}
+.identification-label-qr svg { display: block; width: 100%; height: 100%; max-width: 100%; max-height: 100%; }
+
+.identification-label-public-page { min-height: 100vh; padding: 24px; background: #e2e8f0; }
+.identification-label-public-toolbar {
+  display: flex; max-width: 1100px; margin: 0 auto 16px; align-items: center; justify-content: space-between;
+  border-radius: 12px; padding: 12px 16px; background: #fff; box-shadow: 0 8px 24px rgb(15 23 42 / 12%);
+}
+.identification-label-public-toolbar strong, .identification-label-public-toolbar span { display: block; }
+.identification-label-public-toolbar span { margin-top: 2px; color: #64748b; font-size: 12px; }
+.identification-label-public-toolbar button {
+  display: inline-flex; align-items: center; gap: 8px; border-radius: 8px; padding: 9px 13px;
+  background: #0f172a; color: #fff; font-size: 12px; font-weight: 700;
+}
+.identification-label-public-actions { display: flex; align-items: center; gap: 8px; }
+.identification-label-public-actions button:last-child { background: #1d4ed8; }
+.identification-label-public-preview { max-width: 1100px; margin: 0 auto; }
+.identification-label-public-preview .identification-label-sheet { width: min(100%, 900px); margin: 0 auto; box-shadow: 0 16px 40px rgb(15 23 42 / 18%); }
+.identification-label-public-state { display: grid; min-height: 100vh; place-items: center; background: #f8fafc; color: #475569; }
+.identification-label-public-state--error { color: #b91c1c; }
+
+@media (max-width: 767px) {
+  .identification-label-screen-grid { grid-template-columns: 1fr; }
+  .identification-label-public-page { padding: 12px; }
+}
+
+@media print {
+  body:is(.identification-label-printing, .identification-label-public-printing).identification-label-sheet-printing .identification-label-full-print-only,
+  body:is(.identification-label-printing, .identification-label-public-printing).identification-label-full-page-printing .identification-label-sheet-print-only {
+    display: none !important;
+  }
+
+  body:is(.identification-label-printing, .identification-label-public-printing).identification-label-full-page-printing .identification-label-full-print-only {
+    display: block !important;
+  }
+
+  body.identification-label-printing > *:not(.identification-label-modal) {
+    display: none !important;
+  }
+
+  body.identification-label-printing .identification-label-modal {
+    display: block !important;
+    position: static !important;
+    padding: 0 !important;
+    background: #fff !important;
+  }
+
+  body:is(.identification-label-printing, .identification-label-public-printing) .identification-label-sheet {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+
+  body:is(.identification-label-printing, .identification-label-public-printing) .identification-label-print-page {
+    display: grid !important;
+    grid-template-columns: repeat(2, 94mm);
+    grid-template-rows: repeat(4, 55mm);
+    column-gap: 3mm;
+    row-gap: 2mm;
+    width: 191mm;
+    height: 226mm;
+    margin: 0 auto;
+    break-after: page;
+    page-break-after: always;
+  }
+
+  body:is(.identification-label-printing, .identification-label-public-printing) .identification-label-print-page:last-child,
+  body:is(.identification-label-printing, .identification-label-public-printing) .identification-label-print-page.is-last {
+    break-after: auto;
+    page-break-after: auto;
+  }
+
+  body:is(.identification-label-printing, .identification-label-public-printing) .identification-label-print-page .identification-label-sheet {
+    width: 94mm;
+    height: 55mm;
+    border-width: 0.4mm;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  body:is(.identification-label-printing, .identification-label-public-printing) .identification-label-full-print-page {
+    page: identification-label-full;
+    display: flex !important;
+    width: 281mm;
+    height: 194mm;
+    align-items: center;
+    justify-content: center;
+    margin: 0 auto;
+    break-after: page;
+    page-break-after: always;
+  }
+
+  body:is(.identification-label-printing, .identification-label-public-printing) .identification-label-full-print-page .identification-label-sheet {
+    width: 281mm;
+    height: 164.4mm;
+    border-width: 1mm;
+  }
+
+  body:is(.identification-label-printing, .identification-label-public-printing) .identification-label-full-print-page .identification-label-field { padding: 3.6mm 4.5mm; }
+  body:is(.identification-label-printing, .identification-label-public-printing) .identification-label-full-print-page .identification-label-field-title { font-size: 18.6pt; }
+  body:is(.identification-label-printing, .identification-label-public-printing) .identification-label-full-print-page .identification-label-field-value { font-size: 28.2pt; }
+  body:is(.identification-label-printing, .identification-label-public-printing) .identification-label-full-print-page .identification-label-value--small { font-size: 24.3pt; }
+  body:is(.identification-label-printing, .identification-label-public-printing) .identification-label-full-print-page .identification-label-value--tiny { font-size: 21pt; }
+  body:is(.identification-label-printing, .identification-label-public-printing) .identification-label-full-print-page .identification-label-unique .identification-label-field-value { font-size: 34.5pt; }
+  body:is(.identification-label-printing, .identification-label-public-printing) .identification-label-full-print-page .identification-label-heading { font-size: 27pt; }
+  body:is(.identification-label-printing, .identification-label-public-printing) .identification-label-full-print-page .identification-label-empty-image { font-size: 22.2pt; }
+  body:is(.identification-label-printing, .identification-label-public-printing) .identification-label-full-print-page .identification-label-qr { padding: 3mm; }
+
+  body:is(.identification-label-printing, .identification-label-public-printing) .identification-label-field { padding: 1.2mm 1.5mm; }
+  body:is(.identification-label-printing, .identification-label-public-printing) .identification-label-field-title { font-size: 6.2pt; }
+  body:is(.identification-label-printing, .identification-label-public-printing) .identification-label-field-value { font-size: 9.4pt; }
+  body:is(.identification-label-printing, .identification-label-public-printing) .identification-label-value--small { font-size: 8.1pt; }
+  body:is(.identification-label-printing, .identification-label-public-printing) .identification-label-value--tiny { font-size: 7pt; }
+  body:is(.identification-label-printing, .identification-label-public-printing) .identification-label-unique .identification-label-field-value { font-size: 11.5pt; }
+  body:is(.identification-label-printing, .identification-label-public-printing) .identification-label-heading { font-size: 9pt; }
+  body:is(.identification-label-printing, .identification-label-public-printing) .identification-label-empty-image { font-size: 7.4pt; }
+  body:is(.identification-label-printing, .identification-label-public-printing) .identification-label-qr { padding: 1mm; }
+  body.identification-label-public-printing .identification-label-public-page { min-height: 0; padding: 0; background: #fff; }
+}
 .andon-item-name { display: block; margin-top: 3px; color: #94a3b8; font-size: 0.75em; }
 
 .andon-severity {

@@ -53,6 +53,9 @@ const TabAuditLogs = React.lazy(() => import('./tabs/TabAuditLogs'));
 const TabAndon = React.lazy(() => import('./tabs/TabAndon'));
 const TabLogistics = React.lazy(() => import('./tabs/TabLogisticsConcept'));
 const PublicTruckRequestPage = React.lazy(() => import('./public/PublicTruckRequestPage'));
+const PublicIdentificationLabelPage = React.lazy(() => import('./components/IdentificationLabelModal').then((module) => ({
+  default: module.PublicIdentificationLabelPage,
+})));
 
 const NOTIFICATION_MODULE_OPTIONS = [
   { value: 'all', label: 'Semua Modul' },
@@ -2196,6 +2199,7 @@ const Dashboard = ({ onLogout, token, user }) => {
     cycleTimeSeconds: '',
     imageUrl: '',
     imageThumbUrl: '',
+    packingStandardPdfUrl: '',
     shelfLifeDays: '',
   });
   const [itemModelEntry, setItemModelEntry] = useState('');
@@ -6297,7 +6301,7 @@ const Dashboard = ({ onLogout, token, user }) => {
       dailyCapacityQty: '',
       deliverySchedule: [],
     });
-    setItemMasterForm({ code: '', name: '', partNo: '', type: 'Raw Material', unit: 'PCS', typePack: '', packQty: '', orderLotSize: '', maxDeliveryPerRit: '', isSeasonal: false, suppliers: [], customers: [], modelCodes: [], weight: '', materialGrade: '', grade: '', materialForm: '', widthMm: '', thicknessMm: '', lengthMm: '', diameterMm: '', locationId: '', locationName: '', lineProduction: '', processRouting: [], itemStatus: 'active', inactiveRemarks: '', leadTimeDays: '', cycleTimeSeconds: '', imageUrl: '', imageThumbUrl: '', shelfLifeDays: '' });
+    setItemMasterForm({ code: '', name: '', partNo: '', type: 'Raw Material', unit: 'PCS', typePack: '', packQty: '', orderLotSize: '', maxDeliveryPerRit: '', isSeasonal: false, suppliers: [], customers: [], modelCodes: [], weight: '', materialGrade: '', grade: '', materialForm: '', widthMm: '', thicknessMm: '', lengthMm: '', diameterMm: '', locationId: '', locationName: '', lineProduction: '', processRouting: [], itemStatus: 'active', inactiveRemarks: '', leadTimeDays: '', cycleTimeSeconds: '', imageUrl: '', imageThumbUrl: '', packingStandardPdfUrl: '', shelfLifeDays: '' });
       setItemModelEntry('');
     setLocationForm({ id: '', lineDescription: '', areaId: '', warehouseId: '', category: 'Raw Material', fifoLane: '', machineNote: '' });
     setPackingForm({ code: '', name: '' });
@@ -17353,6 +17357,11 @@ const MainApp = () => {
     if (!match?.[1]) return '';
     try { return decodeURIComponent(match[1]); } catch { return ''; }
   }, []);
+  const publicIdentificationLabelCode = useMemo(() => {
+    if (typeof window === 'undefined') return '';
+    const match = String(window.location.pathname || '').match(/^\/public\/identification-label\/([^/]+)\/?$/i);
+    return match?.[1] || '';
+  }, []);
   const publicApiFetch = useCallback((path, options = {}) => apiRequest(path, options), []);
 
   useEffect(() => {
@@ -17496,6 +17505,14 @@ const MainApp = () => {
           <PublicTruckRequestPage token={publicTruckRequestToken} apiFetch={publicApiFetch} />
         </Suspense>
       </>
+    );
+  }
+
+  if (publicIdentificationLabelCode) {
+    return (
+      <Suspense fallback={<div className="identification-label-public-state">Memuat label...</div>}>
+        <PublicIdentificationLabelPage code={publicIdentificationLabelCode} apiFetch={publicApiFetch} />
+      </Suspense>
     );
   }
 

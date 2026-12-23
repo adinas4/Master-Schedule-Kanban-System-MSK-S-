@@ -14,7 +14,9 @@
     "test:logistics:api": "node scripts/smoke-logistics-api.mjs",
     "audit:cycles": "node scripts/audit-supplier-cycles.mjs",
     "migrate:logistics:check": "node scripts/migrate-logistics-core.mjs",
-    "migrate:logistics": "node scripts/migrate-logistics-core.mjs --apply"
+    "migrate:logistics": "node scripts/migrate-logistics-core.mjs --apply",
+    "normalize:processes": "node scripts/normalize-xlsx-processes.mjs",
+    "normalize:processes:apply": "node scripts/normalize-xlsx-processes.mjs --apply"
   },
   "dependencies": {
     "bcryptjs": "^3.0.2",

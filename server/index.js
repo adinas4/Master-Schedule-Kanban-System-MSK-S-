@@ -26,6 +26,7 @@ import { packingPlanningSchema, packingPlanningItemsSql, planningPackingMatchSql
 import { packingCategory } from "./lib/packing-categories.js";
 import { packingFlowSchema, listPackingFlowStandards, savePackingFlowStandard } from "./lib/packing-flow-standards.js";
 import { packingProposalSchema, submitPackingProposal, savePackingTrial, reviewPackingStandard, applyPackingStandard } from "./lib/packing-standard-proposals.js";
+import { normalizeXlsxProcesses } from "./lib/process-normalization.js";
 import {
   buildSupplierDocumentEmail,
   buildSupplierSummaryPdf,
@@ -123,6 +124,7 @@ app.use((req, res, next) => {
 const uploadsRoot = path.resolve(process.env.UPLOAD_DIR || path.join(__dirname, "uploads"));
 const itemsUploadDir = path.join(uploadsRoot, "items");
 const itemsThumbDir = path.join(itemsUploadDir, "thumbs");
+const itemPackingStandardsDir = path.join(itemsUploadDir, "packing-standards");
 const millsheetUploadDir = path.join(uploadsRoot, "millsheets");
 const frontendDistDir = path.resolve(__dirname, "..", "dist");
 const frontendIndexFile = path.join(frontendDistDir, "index.html");
@@ -452,6 +454,7 @@ const ensureUploadDirs = async () => {
   await fs.mkdir(uploadsRoot, { recursive: true });
   await fs.mkdir(itemsUploadDir, { recursive: true });
   await fs.mkdir(itemsThumbDir, { recursive: true });
+  await fs.mkdir(itemPackingStandardsDir, { recursive: true });
   await fs.mkdir(millsheetUploadDir, { recursive: true });
 };
 
@@ -477,6 +480,18 @@ const deliveryUpload = multer({
       return;
     }
     cb(new Error("File DN harus berupa gambar atau PDF."));
+  },
+});
+
+const packingStandardUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 15 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    if (String(file.mimetype || "").toLowerCase() !== "application/pdf") {
+      cb(new Error("Packing Standard harus berupa PDF."));
+      return;
+    }
+    cb(null, true);
   },
 });
 
@@ -1366,6 +1381,7 @@ const ensureSchema = async () => {
       line_production text,
       image_url text,
       image_thumb_url text,
+      packing_standard_pdf_url text,
       cycle text,
       shelf_life_days integer,
       shelf_life_months integer,
@@ -1423,6 +1439,10 @@ const ensureSchema = async () => {
   await pool.query(`
     alter table items
     add column if not exists image_thumb_url text;
+  `);
+  await pool.query(`
+    alter table items
+    add column if not exists packing_standard_pdf_url text;
   `);
 
   await pool.query(`
@@ -5188,6 +5208,16 @@ const ensureSchema = async () => {
     where coalesce(trim(p.work_center), '') = ''
       and lower(trim(coalesce(l.fifo_lane, ''))) = lower(trim(coalesce(p.name, '')))
   `);
+  const processNormalization = await normalizeXlsxProcesses(pool, { apply: true });
+  if (processNormalization.imported > 0) {
+    console.log("XLSX process normalization completed:", {
+      imported: processNormalization.imported,
+      canonical: processNormalization.canonical,
+      createdCanonical: processNormalization.createdCanonical,
+      reusedCanonical: processNormalization.reusedCanonical,
+      updated: processNormalization.updated,
+    });
+  }
 
   await pool.query(`
     create table if not exists master_categories (
@@ -12610,6 +12640,79 @@ const resolveKanbanCardScanMeta = async (client, kanbanId, itemCode) => {
       ? `Kartu ${cardSeq} di luar target Kanban Edar aktif (${effectiveCardCount}). Ditandai Over PRL.`
       : null,
   };
+};
+
+const loadIdentificationLabelKanbanStock = async (client, itemCode) => {
+  const code = String(itemCode || "").trim();
+  if (!code) return { minCards: null, maxCards: null };
+  const { year, monthKey } = getCurrentPrlPeriod();
+  const workingDays = await getWorkingDaysForPrlPeriod(client, year, monthKey);
+  const result = await client.query(
+    `
+    select
+      case
+        when coalesce(pr.status ->> $2, '') in ('active', 'manual')
+          and (pr.months ->> $2) ~ '^[0-9]+(\\.[0-9]+)?$'
+          and ks.lot_qty > 0
+          and $3::integer > 0
+          then ceil(
+            ((((pr.months ->> $2)::numeric / $3::numeric) / coalesce(nullif(ks.work_hours, 0), 24))
+              * coalesce(nullif(ks.safety_hours, 0), 48))
+            / ks.lot_qty
+          )::integer
+        when ks.calculated_prl_year = $1
+          and ks.calculated_prl_month = $2
+          and ks.calculated_safety_kanban is not null
+          then ks.calculated_safety_kanban
+        when ks.lot_qty > 0
+          then ceil(coalesce(ks.min_qty, 0) / ks.lot_qty)::integer
+        else null
+      end as min_cards,
+      case
+        when coalesce(pr.status ->> $2, '') in ('active', 'manual')
+          and (pr.months ->> $2) ~ '^[0-9]+(\\.[0-9]+)?$'
+          and ks.lot_qty > 0
+          and $3::integer > 0
+          then ceil(
+              ((((pr.months ->> $2)::numeric / $3::numeric) / coalesce(nullif(ks.work_hours, 0), 24))
+                * coalesce(nullif(ks.cycle_x, 0), 1)
+                * coalesce(nullif(ks.cycle_y, 0), 4))
+              / ks.lot_qty
+            )::integer
+            + ceil(
+              ((((pr.months ->> $2)::numeric / $3::numeric) / coalesce(nullif(ks.work_hours, 0), 24))
+                * coalesce(nullif(ks.safety_hours, 0), 48))
+              / ks.lot_qty
+            )::integer
+        when ks.calculated_prl_year = $1
+          and ks.calculated_prl_month = $2
+          and ks.calculated_card_count is not null
+          then ks.calculated_card_count
+        when ks.lot_qty > 0
+          then ceil(coalesce(ks.max_qty, 0) / ks.lot_qty)::integer
+        else issued.total_cards
+      end as max_cards
+    from kanban_settings ks
+    left join prl_records pr on pr.item_code = ks.item_code and pr.year = $1
+    left join lateral (
+      select kc.total_cards
+      from kanban_cards kc
+      where kc.item_code = ks.item_code
+      order by kc.created_at desc, kc.id desc
+      limit 1
+    ) issued on true
+    where ks.item_code = $4
+    limit 1
+    `,
+    [year, monthKey, workingDays, code],
+  );
+  const row = result.rows[0] || null;
+  if (!row) return { minCards: null, maxCards: null };
+  const toCardCount = (value) => {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? Math.max(0, Math.ceil(parsed)) : null;
+  };
+  return { minCards: toCardCount(row.min_cards), maxCards: toCardCount(row.max_cards) };
 };
 
 const resolveKanbanMasterCategoryMeta = async (client, itemType) => {
@@ -33239,6 +33342,76 @@ app.delete("/api/master/vendors/:id", authenticate, requireManageVendors, async 
   }
 });
 
+app.get("/api/public/identification-label/:code", async (req, res) => {
+  try {
+    const code = String(req.params.code || '').trim();
+    if (!code) {
+      res.status(400).json({ error: "UNIQ wajib diisi" });
+      return;
+    }
+    const result = await pool.query(
+      `select
+         i.code, i.part_no, i.name, i.type, i.model, i.pack_qty, i.safety_stock,
+         i.max_delivery_per_rit, i.order_lot_size, i.location_id, i.location_name,
+         i.image_url, i.image_thumb_url, ml.area_id, ma.name as area_name, ml.fifo_lane,
+         coalesce(
+           jsonb_agg(distinct jsonb_build_object('id', ic.customer_id, 'name', coalesce(mc.name, ic.customer_id)))
+             filter (where ic.customer_id is not null),
+           '[]'::jsonb
+         ) as customers
+       from items i
+       left join master_locations ml on ml.id = i.location_id
+       left join master_areas ma on ma.id = ml.area_id
+       left join item_customers ic on ic.item_code = i.code
+       left join master_customers mc on mc.id = ic.customer_id
+       where lower(i.code) = lower($1) and i.code not ilike 'TEST-%'
+       group by i.code, i.part_no, i.name, i.type, i.model, i.pack_qty, i.safety_stock,
+         i.max_delivery_per_rit, i.order_lot_size, i.location_id, i.location_name,
+         i.image_url, i.image_thumb_url, ml.area_id, ma.name, ml.fifo_lane
+       limit 1`,
+      [code],
+    );
+    if (result.rows.length === 0) {
+      res.status(404).json({ error: "Label tidak ditemukan" });
+      return;
+    }
+    const item = result.rows[0];
+    const packQty = Number(item.pack_qty || 0);
+    const kanbanStock = await loadIdentificationLabelKanbanStock(pool, item.code);
+    const stockKbn = (cards) => (cards == null ? '-' : `${cards} KBN`);
+    const location = [...new Set([item.location_id, item.area_name || item.area_id, item.fifo_lane]
+      .map((value) => String(value || '').trim()).filter(Boolean))].join(' - ') || item.location_name || '-';
+    const customer = (item.customers || []).map((entry) => String(entry.id || entry.name || '').trim()).filter(Boolean).join(', ') || '-';
+    const categoryKey = String(item.type || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '');
+    const labelType = categoryKey === 'fg' || categoryKey.includes('finishedgood')
+      ? 'FG'
+      : categoryKey === 'rm' || categoryKey.includes('rawmaterial') || categoryKey.includes('bahanbaku')
+        ? 'RAW MATERIAL'
+        : categoryKey === 'im' || categoryKey.includes('indirect') || categoryKey.includes('consumable')
+          ? 'INDIRECT'
+          : 'CHILDPART';
+    const publicUrl = `${req.protocol}://${req.get('host')}/public/identification-label/${encodeURIComponent(item.code)}`;
+    res.set('Cache-Control', 'public, max-age=300');
+    res.json({
+      code: item.code,
+      partNo: item.part_no || '-',
+      name: item.name || '-',
+      category: item.type || '',
+      labelType,
+      customer,
+      location,
+      packQty: packQty > 0 ? String(packQty) : '-',
+      model: item.model || '-',
+      maxStock: stockKbn(kanbanStock.maxCards),
+      minStock: stockKbn(kanbanStock.minCards),
+      imageUrl: item.image_url || item.image_thumb_url || '',
+      qrValue: publicUrl,
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
 app.get("/api/master/items", authenticate, requireMasterItemRead, async (req, res) => {
   try {
     const bucket = String(req.query.bucket || req.query.category || '').trim().toLowerCase();
@@ -33334,6 +33507,48 @@ app.post("/api/master/items/:code/image", authenticate, requireManageItems, uplo
       originalBytes: originalBuffer.length,
       thumbBytes: thumbBuffer.length,
     });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.post("/api/master/items/:code/packing-standard", authenticate, requireManageItems, packingStandardUpload.single("packingStandard"), async (req, res) => {
+  try {
+    const code = String(req.params.code || "").trim();
+    if (!code) {
+      res.status(400).json({ error: "code wajib diisi" });
+      return;
+    }
+    if (!req.file?.buffer) {
+      res.status(400).json({ error: "File Packing Standard PDF wajib diunggah." });
+      return;
+    }
+    if (req.file.buffer.subarray(0, 5).toString("ascii") !== "%PDF-") {
+      res.status(400).json({ error: "Isi file bukan PDF yang valid." });
+      return;
+    }
+    const existing = await pool.query(
+      "select code, packing_standard_pdf_url from items where code = $1",
+      [code],
+    );
+    if (existing.rows.length === 0) {
+      res.status(404).json({ error: "item tidak ditemukan" });
+      return;
+    }
+
+    const safeCode = sanitizeFileToken(code) || "item";
+    const fileName = `${safeCode}_${Date.now()}.pdf`;
+    const filePath = path.join(itemPackingStandardsDir, fileName);
+    await fs.writeFile(filePath, req.file.buffer);
+    const packingStandardPdfUrl = `/uploads/items/packing-standards/${fileName}`;
+
+    await pool.query(
+      "update items set packing_standard_pdf_url = $1 where code = $2",
+      [packingStandardPdfUrl, code],
+    );
+    await removeLocalUploadFile(existing.rows[0]?.packing_standard_pdf_url);
+
+    res.json({ packingStandardPdfUrl, bytes: req.file.buffer.length });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
